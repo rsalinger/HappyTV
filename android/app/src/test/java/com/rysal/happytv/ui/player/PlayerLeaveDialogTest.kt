@@ -22,6 +22,9 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import com.rysal.happytv.ui.feedback.BackHoldController
+import com.rysal.happytv.ui.feedback.BackHoldDelegate
+import com.rysal.happytv.ui.feedback.HoldTimer
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -166,9 +169,29 @@ class PlayerLeaveDialogTest {
         compose.onNode(hasText("Stop watching?")).assertDoesNotExist()
     }
 
-    /** Mirrors PlayerActivity.dispatchKeyEvent: the sequence routes first. */
-    private fun activityDispatch(seq: LongBackSequence, e: KeyEvent, a: ComponentActivity, stop: () -> Unit) {
-        if (!seq.routeBack(e, HostMode.Full, stop)) a.dispatchKeyEvent(e)
+    /** A timer that never fires: these tests drive the 3 second mark through event times, not a clock. */
+    private object NoTimer : HoldTimer {
+        override fun start(delayMillis: Long, task: () -> Unit) = Unit
+        override fun cancel() = Unit
+    }
+
+    /** What PlayerActivity registers (#267): Full, and a stop that finishes. */
+    private fun backHold(onStop: () -> Unit) = BackHoldController(NoTimer, onReport = {}).also {
+        it.delegate = object : BackHoldDelegate {
+            override val mode: HostMode? = HostMode.Full
+            override fun stop() = onStop()
+            override fun returnToFull() = Unit
+        }
+    }
+
+    /** Mirrors the window callback BackHoldInstaller puts on PlayerActivity: the controller sees Back first. */
+    private fun activityDispatch(c: BackHoldController, e: KeyEvent, a: ComponentActivity) {
+        val consumed = c.dispatch(e.keyCode, e.action, e.repeatCount, e.isLongPress, e.downTime, e.eventTime) {
+            // The replayed short Back, as BackHoldWindowCallback sends it.
+            a.dispatchKeyEvent(KeyEvent(e.downTime, e.downTime, KeyEvent.ACTION_DOWN, e.keyCode, 0))
+            a.dispatchKeyEvent(KeyEvent(e.downTime, e.eventTime, KeyEvent.ACTION_UP, e.keyCode, 0))
+        }
+        if (!consumed) a.dispatchKeyEvent(e)
     }
 
     @Test
@@ -176,7 +199,7 @@ class PlayerLeaveDialogTest {
         // Production wiring: no onLongBack on the screen's focus path matters,
         // the activity decides. Controls hidden first so a short Back opens the dialog.
         var stops = 0
-        val seq = LongBackSequence()
+        val seq = backHold { stops++ }
         // PlayerActivity always passes onLongBack, so the screen's Back gate is live.
         setScreen(movieVm(), withLongBack = true)
         enterFocusSystem()
@@ -185,10 +208,12 @@ class PlayerLeaveDialogTest {
         val t = 1_000L
         compose.activityRule.scenario.onActivity { a ->
             // `input keyevent --longpress`: DOWN, DOWN(long press), UP
-            activityDispatch(seq, KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0), a) { stops++ }
-            activityDispatch(seq, KeyEvent(t, t + 50, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 1), a) { stops++ }
-            activityDispatch(seq, KeyEvent(t, t + 100, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 2), a) { stops++ }
-            activityDispatch(seq, KeyEvent(t, t + 150, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0), a) { stops++ }
+            activityDispatch(seq, KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0), a)
+            activityDispatch(seq, KeyEvent(t, t + 50, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 1), a)
+            activityDispatch(seq, KeyEvent(t, t + 100, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 2), a)
+            // #267: the stop happens on release.
+            assertEquals(0, stops)
+            activityDispatch(seq, KeyEvent(t, t + 150, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0), a)
         }
         compose.waitForIdle()
         assertEquals(1, stops)
@@ -196,8 +221,8 @@ class PlayerLeaveDialogTest {
 
         // A short Back afterwards is a normal Back: it opens the dialog.
         compose.activityRule.scenario.onActivity { a ->
-            activityDispatch(seq, KeyEvent(t, t + 500, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0), a) { stops++ }
-            activityDispatch(seq, KeyEvent(t, t + 560, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0), a) { stops++ }
+            activityDispatch(seq, KeyEvent(t + 500, t + 500, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0), a)
+            activityDispatch(seq, KeyEvent(t + 500, t + 560, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0), a)
         }
         compose.waitForIdle()
         assertEquals(1, stops)
@@ -206,13 +231,17 @@ class PlayerLeaveDialogTest {
 
     @Test
     fun longPressFlagAloneAlsoCountsAsAHold() {
-        val seq = LongBackSequence()
         var stops = 0
+        val seq = backHold { stops++ }
         val t = 1_000L
+        fun send(e: KeyEvent) = seq.dispatch(e.keyCode, e.action, e.repeatCount, e.isLongPress, e.downTime, e.eventTime)
         val down = KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0)
         val long = KeyEvent(t, t + 500, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0, 0, 0, 0, KeyEvent.FLAG_LONG_PRESS)
-        assertEquals(false, seq.routeBack(down, HostMode.Full) { stops++ })
-        assertEquals(true, seq.routeBack(long, HostMode.Full) { stops++ })
+        val up = KeyEvent(t, t + 900, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK, 0)
+        assertEquals(true, send(down))
+        assertEquals(true, send(long))
+        assertEquals("the stop waits for the release", 0, stops)
+        assertEquals(true, send(up))
         assertEquals(1, stops)
     }
 

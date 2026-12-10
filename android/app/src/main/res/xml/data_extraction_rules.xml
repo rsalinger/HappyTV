@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- #19: Android 12 and newer (android:dataExtractionRules). Include-only, for
      both Google cloud backup and device-to-device transfer: just the household
-     file. Sign-in details and the database never leave the device. -->
+     file. Sign-in details and the database never leave the device.
+     #280: that includes the report copies in the external files folder (domain "external"). -->
 <data-extraction-rules>
     <cloud-backup>
         <include domain="file" path="household_backup.json" />

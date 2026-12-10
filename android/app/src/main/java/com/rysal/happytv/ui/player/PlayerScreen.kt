@@ -435,6 +435,10 @@ fun PlayerScreen(
             // #84: Back cancels the countdown (stays on the ended frame); a second Back leaves.
             endOfPlayback is EndOfPlayback.Countdown -> viewModel.cancelCountdown()
             endOfPlayback is EndOfPlayback.Stopped -> onBack()
+            // #291: a movie or episode this TV cannot decode never started, so Back leaves
+            // without "Stop watching?". Nothing is saved: persistProgress ignores this state.
+            viewModel.state.value is PlayerUiState.UnsupportedFormat &&
+                liveContent()?.mode == PlaybackMode.Movie -> onBack()
             tracksPanelOpen -> {
                 tracksPanelOpen = false
                 showControls()
@@ -1141,8 +1145,8 @@ private fun PlayerUnsupportedFormatCard(
 ) {
     PlayerErrorCard(
         content = content,
-        heading = PlayerViewModel.UNSUPPORTED_FORMAT_HEADING,
-        body = PlayerViewModel.UNSUPPORTED_FORMAT_BODY,
+        heading = PlayerViewModel.unsupportedFormatHeading(content),
+        body = PlayerViewModel.unsupportedFormatBody(content),
         onBackToChannels = onBackToChannels,
         onTryAgain = null,
         backToChannelsFocus = backToChannelsFocus,

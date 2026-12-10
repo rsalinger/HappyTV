@@ -94,8 +94,8 @@ class CrashReportsFlowTest {
 
         vm.chooseLocation(BackupAction.SAVE_CRASH_REPORTS, storage.tv)
         val notice = settle() as BackupStep.Notice
-        assertEquals("Crash reports saved", notice.title)
-        assertEquals("Saved 2 crash reports to the HappyTV folder on This TV.", notice.body)
+        assertEquals("Reports saved", notice.title)
+        assertEquals("Saved 2 reports to the HappyTV folder on This TV.", notice.body)
         assertEquals(2, storage.tv.folder.listFiles()!!.size)
         // The app still keeps its own copies.
         assertEquals(2, store.count())
@@ -105,7 +105,30 @@ class CrashReportsFlowTest {
     fun `one report is worded in the singular`() {
         store.write(ReportKind.CRASH, 1_700_000_000_000, "only")
         vm.chooseLocation(BackupAction.SAVE_CRASH_REPORTS, storage.tv)
-        assertEquals("Saved 1 crash report to the HappyTV folder on This TV.", (settle() as BackupStep.Notice).body)
+        assertEquals("Saved 1 report to the HappyTV folder on This TV.", (settle() as BackupStep.Notice).body)
+    }
+
+    @Test
+    fun `playback reports are counted and copied with the crash reports but are not a last crash`() {
+        val playback = CrashReportStore(File(root, "playback-reports"))
+        val both = BackupViewModel(NoEngine(), storage, CoroutineScope(Dispatchers.Unconfined), store, playback)
+        playback.write(ReportKind.PLAYBACK, 1_700_000_500_000, "playback one")
+        both.refreshAccess()
+        assertNull("a playback report is not a crash", both.ui.value.lastCrashMillis)
+        assertEquals(1, both.ui.value.crashReportCount)
+
+        store.write(ReportKind.CRASH, 1_700_000_000_000, "crash one")
+        both.refreshAccess()
+        assertEquals(1_700_000_000_000, both.ui.value.lastCrashMillis)
+        assertEquals(2, both.ui.value.crashReportCount)
+
+        both.chooseLocation(BackupAction.SAVE_CRASH_REPORTS, storage.tv)
+        val end = System.currentTimeMillis() + 10_000
+        while (both.ui.value.step is BackupStep.Working && System.currentTimeMillis() < end) Thread.sleep(10)
+        assertEquals("Saved 2 reports to the HappyTV folder on This TV.", (both.ui.value.step as BackupStep.Notice).body)
+        val names = storage.tv.folder.listFiles()!!.map { it.name }
+        assertTrue(names.any { it.startsWith("playback-") })
+        assertTrue(names.any { it.startsWith("crash-") })
     }
 
     @Test
@@ -120,7 +143,7 @@ class CrashReportsFlowTest {
         assertEquals(BackupAction.SAVE_CRASH_REPORTS, vm.accessExplained())
         vm.refreshAccess()
         val notice = vm.ui.value.step as BackupStep.Notice
-        assertTrue(notice.body.startsWith("Crash reports can't be saved"))
+        assertTrue(notice.body.startsWith("Reports can't be saved"))
         assertFalse(storage.tv.folder.exists())
     }
 
@@ -131,7 +154,7 @@ class CrashReportsFlowTest {
         val bad = BackupLocation("USB drive", File(blocker, "HappyTV"), isDrive = true, pathLabel = "x")
         vm.chooseLocation(BackupAction.SAVE_CRASH_REPORTS, bad)
         val notice = settle() as BackupStep.Notice
-        assertEquals("Crash reports not saved", notice.title)
+        assertEquals("Reports not saved", notice.title)
         assertTrue(notice.body.contains("USB drive"))
     }
 

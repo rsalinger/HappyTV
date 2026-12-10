@@ -2,7 +2,6 @@ package com.rysal.happytv.ui.player
 
 import com.rysal.happytv.ui.catalog.cleanEpisodeTitle
 import com.rysal.happytv.data.Graph
-import com.rysal.happytv.data.dao.CategoryDao
 import com.rysal.happytv.data.dao.EpgProgramDao
 import com.rysal.happytv.data.dao.HiddenChannelDao
 import com.rysal.happytv.data.dao.RecentChannelDao
@@ -172,7 +171,6 @@ class GraphPlayerRepository(
     private val watchProgressDao: WatchProgressDao? = null,
     private val recentChannelDao: RecentChannelDao? = null,
     private val hiddenChannelDao: HiddenChannelDao? = null,
-    private val categoryDao: CategoryDao? = null,
     private val clock: () -> Long = System::currentTimeMillis,
 ) : PlayerRepository {
 
@@ -262,11 +260,9 @@ class GraphPlayerRepository(
         val ids = recents.recent().first().map { it.streamId }.distinct()
         if (ids.isEmpty()) return emptyList()
         val hiddenIds = hiddenChannelDao?.observeIds(StreamType.LIVE)?.first()?.toSet().orEmpty()
-        val hiddenCategories = categoryDao?.getByType(StreamType.LIVE)
-            ?.filter { it.isHidden }?.map { it.id }?.toSet().orEmpty()
         // Chunked so a long history stays under SQLite's bound-variable limit.
         val lineup = ids.chunked(400).flatMap { liveStreamDao.getByIds(it) }.associateBy { it.id }
-        return RecentChannels.select(ids, currentStreamId, lineup, hiddenIds, hiddenCategories)
+        return RecentChannels.select(ids, currentStreamId, lineup, hiddenIds)
             .map { RecentChannels.card(it, it.epgChannelId?.let { epg -> nowNext(epg, nowUtcMillis) }) }
     }
 
@@ -345,5 +341,4 @@ fun Graph.playerRepository(): PlayerRepository = GraphPlayerRepository(
     watchProgressDao = database.watchProgressDao(),
     recentChannelDao = database.recentChannelDao(),
     hiddenChannelDao = database.hiddenChannelDao(),
-    categoryDao = database.categoryDao(),
 )

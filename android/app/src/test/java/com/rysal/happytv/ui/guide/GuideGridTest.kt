@@ -423,10 +423,10 @@ class GuideGridTest {
     }
 
     @Test
-    fun `dialog for a future program offers Remind me`() {
+    fun `dialog for a future program has no button and no initial button`() {
         val dialog = dialogFor(replay = false, start = at(15, 30), end = at(16, 30))
-        assertEquals(listOf(GuideDialogButton.REMIND), dialog.buttons)
-        assertEquals(GuideDialogButton.REMIND, dialog.initialButton)
+        assertEquals(emptyList<GuideDialogButton>(), dialog.buttons)
+        assertNull(dialog.initialButton)
         assertNull(dialog.progressFraction)
     }
 

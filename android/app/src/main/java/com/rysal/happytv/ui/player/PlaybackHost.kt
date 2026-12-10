@@ -16,6 +16,8 @@ import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
 import com.rysal.happytv.BuildConfig
 import com.rysal.happytv.data.BackWhileWatching
+import com.rysal.happytv.crash.AutoKind
+import com.rysal.happytv.crash.PlaybackDiagnostics
 import com.rysal.happytv.data.entity.WatchProgressPolicy
 import com.rysal.happytv.perf.HtvPerf
 import kotlinx.coroutines.CoroutineScope
@@ -111,6 +113,15 @@ internal class PlaybackHost(
     /** Debug-only (#16): longest rendered-frame gap after Back. */
     private val backGap = FrameGapProbe()
 
+    /** #267: the Media3 listener of the current engine, and how many app-level retries this stream has had. */
+    private var eventLogger: PlayerEventLogger? = null
+    private var retryAttempts = 0
+
+    /** #279: reconnects live playback that has sat in BUFFERING for [StallPolicy.STALL_TIMEOUT_MILLIS]. */
+    private val stallWatchdog = StallWatchdog(scope, now = System::currentTimeMillis, onFire = ::onStallFired)
+
+    private val network = NetworkEvents(context, emit = { PlaybackDiagnostics.event(it) }, active = { engine != null })
+
     /** Starts the collectors. Call once, from `onCreate`. */
     fun attach() {
         // Rebuild the pipeline when the URL changes (first Ready, Replay's
@@ -123,8 +134,48 @@ internal class PlaybackHost(
                 }
                 .distinctUntilChanged()
                 .collect { target ->
-                    Log.i(TAG, "target changed: mode=${target?.mode}")
-                    if (target != null) lifecycle.prepareFor(target)
+                    Log.i(TAG, "target changed: mode=${target?.mode?.logLabel()}")
+                    stallWatchdog.cancel()
+                    if (target != null) {
+                        retryAttempts = 0
+                        PlaybackDiagnostics.startEpisode()
+                        PlaybackDiagnostics.event("playback start ${viewModel.describeForLog()} mode=${target.mode.logLabel()}")
+                        eventLogger?.playbackStarted()
+                        lifecycle.prepareFor(target)
+                        refreshStallWatchdog()
+                    }
+                }
+        }
+
+        // #267: every PlayerUiState change goes in the event log; an ending in error or offline
+        // saves a playback report (rate limited by the reporter).
+        scope.launch {
+            viewModel.state
+                .map { it.logLabel() to it.endingReason() }
+                .distinctUntilChanged()
+                .collect { (label, endingReason) ->
+                    refreshStallWatchdog()
+                    PlaybackDiagnostics.event("ui state $label")
+                    if (endingReason != null) PlaybackDiagnostics.autoReport(endingReason, AutoKind.Ending)
+                }
+        }
+
+        // #267: connectivity changes while a player exists.
+        network.start()
+
+        // #272 / #279: a terminal card replaces the picture, so whatever the engine is still doing
+        // must stop: audio Media3 kept playing under a skipped video track (#272), and a stalled
+        // stream that would otherwise recover, play or error behind the offline card and hold a
+        // provider connection (#279). A decoder or redirect failure has stopped the player already.
+        scope.launch {
+            viewModel.state
+                .map { it.isTerminalCard() }
+                .distinctUntilChanged()
+                .collect { card ->
+                    if (card) {
+                        stallWatchdog.cancel()
+                        engine?.stop()
+                    }
                 }
         }
 
@@ -132,7 +183,18 @@ internal class PlaybackHost(
         scope.launch {
             viewModel.effects.collect { effect ->
                 when (effect) {
-                    PlayerEffect.RetryPrepare -> exoPlayer?.prepare()
+                    PlayerEffect.RetryPrepare -> {
+                        retryAttempts++
+                        eventLogger?.retryAttempt(retryAttempts)
+                        PlaybackDiagnostics.autoReport("retrying message shown")
+                        exoPlayer?.prepare()
+                    }
+                    PlayerEffect.RetryAtLiveEdge -> {
+                        retryAttempts++
+                        eventLogger?.retryAttempt(retryAttempts)
+                        PlaybackDiagnostics.autoReport("retrying message shown")
+                        engine?.reconnectAtLiveEdge()
+                    }
                     is PlayerEffect.SelectAudioTrack ->
                         exoPlayer?.selectTrack(effect.groupIndex, effect.trackIndex)
                     is PlayerEffect.SelectSubtitleTrack ->
@@ -171,13 +233,13 @@ internal class PlaybackHost(
         channelList = list
         if (engine != null) HtvPerf.start(HtvPerf.PLAYER_ZAP)
         _playingStreamId.value = launch.streamId
-        _mode.value = HostMode.Full
+        changeMode(HostMode.Full, ModeCause.Play)
         viewModel.start(launch)
     }
 
     /** OK on the channel that is already the preview: enlarge it, no reload. */
     fun enterFull() {
-        if (mode == HostMode.Preview) _mode.value = HostMode.Full
+        if (mode == HostMode.Preview) changeMode(HostMode.Full, ModeCause.UserSelect)
     }
 
     /**
@@ -185,11 +247,26 @@ internal class PlaybackHost(
      * to the preview slot, the player is untouched. Starts the
      * `player.back.preview` mark (ended by the screen once it is interactive).
      */
-    fun toPreview() {
+    fun toPreview(cause: ModeCause = ModeCause.UserBack) {
         if (mode != HostMode.Full) return
         HtvPerf.start(HtvPerf.PLAYER_BACK_PREVIEW)
         if (frameGapProbe) backGap.arm(scope)
-        _mode.value = HostMode.Preview
+        changeMode(HostMode.Preview, cause)
+    }
+
+    /**
+     * The one place [_mode] changes (#267): logs the change and its cause, and saves a playback
+     * report when full screen is left for a reason that is neither the viewer's Back nor a
+     * lifecycle stop.
+     */
+    private fun changeMode(to: HostMode, cause: ModeCause) {
+        val from = _mode.value
+        _mode.value = to
+        if (from == to) return
+        PlaybackDiagnostics.event("host mode ${from.logLabel()} -> ${to.logLabel()} cause=${cause.label}")
+        if (from == HostMode.Full && to != HostMode.Full && !cause.expected) {
+            PlaybackDiagnostics.autoReport("left full screen: ${cause.label}", AutoKind.Ending)
+        }
     }
 
     /**
@@ -201,7 +278,7 @@ internal class PlaybackHost(
         val action = PlayerPolicy.backAction(playbackMode, backWhileWatching, longPress)
         when (action) {
             BackAction.ToPreview -> toPreview()
-            BackAction.StopPlayback, BackAction.Leave -> stopPlayback()
+            BackAction.StopPlayback, BackAction.Leave -> stopPlayback(ModeCause.UserBack)
         }
         return action
     }
@@ -212,11 +289,13 @@ internal class PlaybackHost(
      * rebuild it. Used by Back with Stop playback, long-press Back, an error
      * card's Back, leaving Live TV's window (Home, Settings, screen off).
      */
-    fun stopPlayback() {
+    fun stopPlayback(cause: ModeCause = ModeCause.Other) {
+        stallWatchdog.cancel()
         saveProgress()
         HtvPerf.cancel(HtvPerf.PLAYER_ZAP)
         HtvPerf.cancel(HtvPerf.PLAYER_BACK_PREVIEW)
-        _mode.value = HostMode.Idle
+        if (mode != HostMode.Idle || engine != null) PlaybackDiagnostics.event("playback end cause=${cause.label}")
+        changeMode(HostMode.Idle, cause)
         _playingStreamId.value = null
         channelList = ChannelListSource.OwnCategory
         viewModel.stop()
@@ -229,7 +308,7 @@ internal class PlaybackHost(
      * auto-resume (design note on #11). A finishing stop is the destroy path's.
      */
     fun onActivityStopped(finishing: Boolean) {
-        if (PlayerPolicy.stopHostOnActivityStop(mode, finishing)) stopPlayback()
+        if (PlayerPolicy.stopHostOnActivityStop(mode, finishing)) stopPlayback(ModeCause.Lifecycle)
     }
 
     /** `Activity.onStart`. No-op until a target exists. */
@@ -237,12 +316,16 @@ internal class PlaybackHost(
 
     /** `Activity.onStop`. */
     fun onStop() {
+        stallWatchdog.cancel()
         saveProgress()
         lifecycle.onStop()
     }
 
     /** Composition dispose: the destroy path (Back, finish, system reclaim). */
     fun release() {
+        if (engine != null) PlaybackDiagnostics.event("playback end cause=${ModeCause.Lifecycle.label} (host released)")
+        network.stop()
+        stallWatchdog.cancel()
         saveProgress()
         HtvPerf.cancel(HtvPerf.PLAYER_NEXT_EPISODE)
         lifecycle.releaseForDestroy()
@@ -259,12 +342,35 @@ internal class PlaybackHost(
         viewModel.persistProgress(attached.currentPosition, duration)
     }
 
+    /** #279: re-evaluates whether the stall clock should run, from the engine and the current UI state. */
+    internal fun refreshStallWatchdog() {
+        val attached = engine
+        val liveReady = (viewModel.state.value as? PlayerUiState.Ready)?.content?.mode == PlaybackMode.Live
+        stallWatchdog.update(
+            attached != null && StallPolicy.shouldWatch(liveReady, attached.playbackState, attached.playWhenReady),
+        )
+    }
+
+    /** #279: the clock ran out. Log it, save the stall report once per playback, and spend one retry. */
+    private fun onStallFired(elapsedMillis: Long) {
+        PlaybackDiagnostics.event("stall watchdog fired after ${elapsedMillis}ms")
+        if (retryAttempts == 0) PlaybackDiagnostics.autoReport("stalled ${StallPolicy.STALL_TIMEOUT_MILLIS / 1000}s", AutoKind.Ending)
+        viewModel.onStreamStall()
+    }
+
     /** Builds a Media3 engine and binds the listeners to it. */
     private fun buildEngine(url: String): PlaybackEngine {
         // The URL carries credentials, so it is deliberately not logged.
         Log.i(TAG, "buildEngine: PlayerFactory.build()")
         val created = PlayerFactory.build(context)
         attachPlayerListeners(created, viewModel)
+        // #267: errors, load errors, stalls, bandwidth and dropped frames into the event log.
+        val logger = PlayerEventLogger(
+            emit = { PlaybackDiagnostics.event(it) },
+            liveOffsetMillis = { created.currentLiveOffset.takeIf { it != C.TIME_UNSET } },
+        )
+        eventLogger = logger
+        created.addAnalyticsListener(logger)
         if (frameGapProbe) created.setVideoFrameMetadataListener(backGap)
         return ExoPlayerEngine(context, created)
     }
@@ -275,7 +381,7 @@ internal class PlaybackHost(
                 override fun onPlayerError(error: PlaybackException) {
                     Log.w(TAG, "onPlayerError: errorCode=${error.errorCode} " +
                         "errorCodeName=${error.errorCodeName} message=${error.message} " +
-                        "cause=${error.cause}", error)
+                        "cause=${stableExceptionName(error)}", error)
                     // F-68: the code is the whole diagnosis. 4001 (and its
                     // neighbours) means this TV cannot decode the format — a
                     // capability wall, not a dead channel — and the ViewModel
@@ -283,9 +389,13 @@ internal class PlaybackHost(
                     viewModel.onStreamError(error, error.errorCode)
                 }
 
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    refreshStallWatchdog()
+                }
+
                 override fun onTracksChanged(tracks: Tracks) {
                     Log.i(TAG, "onTracksChanged: groups=${tracks.groups.size}")
-                    viewModel.onTracks(tracks.toPlayerTracks())
+                    viewModel.onTracks(tracks.toPlayerTracks(), tracks.toTrackSupport())
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -298,6 +408,7 @@ internal class PlaybackHost(
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     Log.i(TAG, "onPlaybackStateChanged: ${playbackStateName(playbackState)} ($playbackState)")
                     viewModel.onBuffering(playbackState == Player.STATE_BUFFERING)
+                    refreshStallWatchdog()
                     if (playbackState == Player.STATE_READY) viewModel.onMediaRendered()
                     if (playbackState == Player.STATE_ENDED) viewModel.onPlaybackEnded(player.duration.takeIf { it > 0L } ?: 0L)
                 }
@@ -376,6 +487,22 @@ class PlayerHandleBridge : PlayerHandle {
         player?.prepare()
     }
 }
+
+/** #272: the video tracks' support flags and selection, for the unsupported-format decision. */
+internal fun Tracks.toTrackSupport(): TrackSupport = TrackSupport(
+    groups.filter { it.type == C.TRACK_TYPE_VIDEO }.flatMap { group ->
+        (0 until group.length).map { index ->
+            VideoTrackFit(
+                fit = when (group.getTrackSupport(index)) {
+                    C.FORMAT_HANDLED -> TrackFit.Supported
+                    C.FORMAT_EXCEEDS_CAPABILITIES -> TrackFit.ExceedsCapabilities
+                    else -> TrackFit.Unsupported
+                },
+                selected = group.isTrackSelected(index),
+            )
+        }
+    },
+)
 
 /**
  * Audio + subtitle options from `Player.tracks` — the ViewModel hides the

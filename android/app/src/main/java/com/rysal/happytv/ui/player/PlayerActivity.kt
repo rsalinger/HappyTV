@@ -17,6 +17,8 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.rysal.happytv.ui.feedback.BackHoldDelegate
+import com.rysal.happytv.ui.feedback.registerBackHold
 import com.rysal.happytv.ui.theme.HappyTvTheme
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -69,6 +71,17 @@ class PlayerActivity : ComponentActivity() {
             isFinishing = { isFinishing },
         )
 
+        // #66, #267: a Back hold released before 3 seconds stops and returns to details even when
+        // nothing in the Compose tree has focus; at 3 seconds a playback report is saved and playback
+        // continues. The rules live in LongBackSequence; the shared BackHoldInstaller calls this.
+        registerBackHold(
+            object : BackHoldDelegate {
+                override val mode: HostMode? = HostMode.Full
+                override fun stop() = finish()
+                override fun returnToFull() = Unit
+            },
+        )
+
         setContent {
             HappyTvTheme(alwaysDark = true) {
                 // #239: only isBuffering, so the 1 s position tick recomposes nothing here.
@@ -116,7 +129,7 @@ class PlayerActivity : ComponentActivity() {
         // Exit paths the activity owns: replay without an archive, no login.
         lifecycleScope.launch {
             viewModel.uiState.collectLatest { state ->
-                Log.i(TAG, "state observer: ${state::class.simpleName}")
+                Log.i(TAG, "state observer: ${state.logLabel()}")
                 when (state) {
                     is PlayerUiState.ReplayUnsupported -> {
                         Log.w(TAG, "state: ReplayUnsupported → toast + finish()")
@@ -131,18 +144,6 @@ class PlayerActivity : ComponentActivity() {
                 }
             }
         }
-    }
-
-    private val longBack = LongBackSequence()
-
-    /**
-     * A Back hold stops and returns to details even when nothing in the Compose
-     * tree has focus (#66 QA). Compose sees the initial Back down first and a
-     * short Back acts on release, so the hold must be recognised here.
-     */
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (::host.isInitialized && longBack.routeBack(event, HostMode.Full) { finish() }) return true
-        return super.dispatchKeyEvent(event)
     }
 
     override fun onStart() {

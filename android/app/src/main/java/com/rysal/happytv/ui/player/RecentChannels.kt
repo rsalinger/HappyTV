@@ -36,15 +36,14 @@ internal object RecentChannels {
 
     /**
      * Which recently watched channels the row offers: [recentIdsNewestFirst] in order, without the
-     * channel playing now, repeats, channels that are no longer in the lineup ([lineup]), hidden
-     * channels and channels in hidden categories, capped at [cap].
+     * channel playing now, repeats, channels that are no longer in the lineup ([lineup]) and
+     * individually hidden channels, capped at [cap]. A hidden category does not filter the row (#288).
      */
     fun select(
         recentIdsNewestFirst: List<String>,
         currentStreamId: String?,
         lineup: Map<String, LiveStream>,
         hiddenChannelIds: Set<String>,
-        hiddenCategoryIds: Set<String>,
         cap: Int = RECENT_CHANNELS_MAX,
     ): List<LiveStream> {
         val seen = HashSet<String>()
@@ -53,7 +52,7 @@ internal object RecentChannels {
             if (picked.size >= cap) break
             if (id == currentStreamId || !seen.add(id)) continue
             val stream = lineup[id] ?: continue
-            if (id in hiddenChannelIds || stream.categoryId in hiddenCategoryIds) continue
+            if (id in hiddenChannelIds) continue
             picked += stream
         }
         return picked

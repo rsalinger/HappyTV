@@ -16,6 +16,7 @@ import com.rysal.happytv.backup.RestoreFailure
 import com.rysal.happytv.backup.RestoreResult
 import com.rysal.happytv.crash.CrashRecorder
 import com.rysal.happytv.crash.CrashReportStore
+import com.rysal.happytv.crash.PlaybackDiagnostics
 import com.rysal.happytv.data.Graph
 import java.io.File
 import java.text.DateFormat
@@ -107,6 +108,8 @@ class BackupViewModel(
     private val scope: CoroutineScope,
     /** #259: the local crash reports; null means none are recorded. */
     private val crashReports: CrashReportStore? = null,
+    /** #267: the playback reports; saved and counted with the crash reports. */
+    private val playbackReports: CrashReportStore? = null,
 ) : ViewModel() {
 
     private val _ui = MutableStateFlow(
@@ -145,9 +148,11 @@ class BackupViewModel(
 
     /** Reads file names only: the folder holds at most five small files. */
     private fun BackupUiState.withCrashReports(): BackupUiState {
-        val store = crashReports ?: return this
-        val reports = store.list()
-        return copy(lastCrashMillis = reports.firstOrNull()?.timeMillis, crashReportCount = reports.size)
+        if (crashReports == null && playbackReports == null) return this
+        val crashes = crashReports?.list().orEmpty()
+        val playback = playbackReports?.count() ?: 0
+        // "Last crash" is about crashes and abnormal exits only; the count covers every report that can be saved.
+        return copy(lastCrashMillis = crashes.firstOrNull()?.timeMillis, crashReportCount = crashes.size + playback)
     }
 
     /** Continue on the explanation: the screen opens the system access screen next. */
@@ -197,10 +202,12 @@ class BackupViewModel(
 
     /** #259: copies the kept reports into the location's HappyTV folder, then says where. */
     private fun saveCrashReportsTo(location: BackupLocation) {
-        setStep(BackupStep.Working("Saving crash reports", "One moment."))
+        setStep(BackupStep.Working("Saving reports", "One moment."))
         scope.launch {
             val saved = try {
-                withContext(Dispatchers.IO) { crashReports?.copyAllTo(location.folder) ?: 0 }
+                withContext(Dispatchers.IO) {
+                    (crashReports?.copyAllTo(location.folder) ?: 0) + (playbackReports?.copyAllTo(location.folder) ?: 0)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -210,13 +217,13 @@ class BackupViewModel(
             setStep(
                 when {
                     saved == null -> Msg.of(
-                        "Crash reports not saved",
+                        "Reports not saved",
                         writeFailureMessage(BackupWriteFailure.CANNOT_WRITE, location.label),
                     )
-                    saved == 0 -> Msg.of("No crash reports", "There are no crash reports to save.")
+                    saved == 0 -> Msg.of("No reports", "There are no reports to save.")
                     else -> Msg.of(
-                        "Crash reports saved",
-                        "Saved ${plural(saved, "crash report")} to the ${BackupStorage.FOLDER_NAME} folder on ${location.label}.",
+                        "Reports saved",
+                        "Saved ${plural(saved, "report")} to the ${BackupStorage.FOLDER_NAME} folder on ${location.label}.",
                     )
                 },
             )
@@ -350,7 +357,7 @@ class BackupViewModel(
         fun of(title: String, body: String) = BackupStep.Notice(title, body)
         fun noAccessForCrashReports() = of(
             "All files access is off",
-            "Crash reports can't be saved until you turn it on. Everything else in HappyTV works as before.",
+            "Reports can't be saved until you turn it on. Everything else in HappyTV works as before.",
         )
         fun noAccess() = of(
             "All files access is off",
@@ -366,6 +373,7 @@ class BackupViewModel(
                 storage = AndroidBackupStorage(Graph.appContext),
                 scope = Graph.appScope,
                 crashReports = CrashRecorder.current?.store,
+                playbackReports = PlaybackDiagnostics.reporter?.store,
             ) as T
         }
     }

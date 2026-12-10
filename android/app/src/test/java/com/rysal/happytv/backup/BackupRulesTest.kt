@@ -61,4 +61,14 @@ class BackupRulesTest {
             File("src/main/java/com/rysal/happytv/backup/HappyTvBackupAgent.kt").readText().contains("class HappyTvBackupAgent : BackupAgent()"),
         )
     }
+
+    /** #280: the reports mirror in the external files folder must never be backed up or transferred. */
+    @Test
+    fun `neither rule file names the external domain where the report copies live`() {
+        for (name in listOf("backup_rules.xml", "data_extraction_rules.xml")) {
+            val text = File(res, name).readText()
+            assertTrue("$name must not name the external domain", !text.contains("domain=\"external\""))
+            assertTrue("$name stays include-only", !text.contains("<exclude"))
+        }
+    }
 }

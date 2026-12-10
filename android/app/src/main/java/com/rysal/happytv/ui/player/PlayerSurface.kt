@@ -1,5 +1,8 @@
 package com.rysal.happytv.ui.player
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
@@ -63,6 +66,37 @@ internal class KeepScreenOnBinder(private val view: PlayerView) : Player.Listene
     }
 }
 
+/** #278: how much black covers the picture while buffering in full screen (the old 35% picture is 65% black). */
+internal const val BUFFERING_SCRIM_ALPHA = 0.65f
+
+/** What the surface host draws for one state (#278). Pure so every mode and state is testable. */
+internal data class SurfaceLook(val viewAlpha: Float, val groundBlack: Boolean, val scrimAlpha: Float)
+
+/**
+ * Full screen sits over the Live TV guide, so its view alpha is only 1 or 0 and buffering dims with
+ * a scrim over an opaque black ground (view alpha made the SurfaceView and the black behind it
+ * translucent, so the guide showed through a stalled stream). The preview is exactly as before:
+ * no extra ground, buffering is the 35% view alpha, and a modal overlay hides the view.
+ */
+internal fun surfaceLook(fullScreen: Boolean, visible: Boolean, dimmed: Boolean, overlayHidden: Boolean): SurfaceLook =
+    if (fullScreen) {
+        SurfaceLook(
+            viewAlpha = if (overlayHidden) 0f else 1f,
+            groundBlack = visible && !overlayHidden,
+            scrimAlpha = if (dimmed && visible && !overlayHidden) BUFFERING_SCRIM_ALPHA else 0f,
+        )
+    } else {
+        SurfaceLook(
+            viewAlpha = when {
+                overlayHidden -> 0f
+                dimmed -> 0.35f
+                else -> 1f
+            },
+            groundBlack = false,
+            scrimAlpha = 0f,
+        )
+    }
+
 /**
  * The one Media3 surface: a single `AndroidView`/[PlayerView], created once and
  * never re-parented (re-parenting cycles the SurfaceView and risks the F-48
@@ -84,9 +118,13 @@ internal fun PlayerSurface(
      * playback and audio continue.
      */
     overlayHidden: Boolean = false,
+    /** #278: true when the surface fills the screen over the guide (Live TV Full, the player activity). */
+    fullScreen: Boolean = true,
 ) {
+    val look = surfaceLook(fullScreen, visible, dimmed, overlayHidden)
+    Box(modifier = if (look.groundBlack) modifier.background(PlayerColors.VideoBlack) else modifier) {
     AndroidView(
-        modifier = modifier,
+        modifier = Modifier.fillMaxSize(),
         onRelease = { view -> (view.tag as? KeepScreenOnBinder)?.release() },
         factory = { context ->
             PlayerView(context).apply {
@@ -101,12 +139,12 @@ internal fun PlayerSurface(
                 ?: KeepScreenOnBinder(view).also { view.tag = it }
             binder.bind(player, visible)
             view.visibility = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE
-            // Buffering dims the video to 35% (design spec other states).
-            view.alpha = when {
-                overlayHidden -> 0f
-                dimmed -> 0.35f
-                else -> 1f
-            }
+            view.alpha = look.viewAlpha
         },
     )
+    // Buffering dims the video to 35% (design spec other states) over an opaque black ground.
+    if (look.scrimAlpha > 0f) {
+        Box(Modifier.fillMaxSize().background(PlayerColors.VideoBlack.copy(alpha = look.scrimAlpha)))
+    }
+    }
 }

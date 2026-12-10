@@ -10,8 +10,10 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.rysal.happytv.crash.CrashRecorder
 import com.rysal.happytv.crash.DebugForcedCrash
+import com.rysal.happytv.crash.PlaybackDiagnostics
 import com.rysal.happytv.data.Graph
 import com.rysal.happytv.data.guide.HttpXmlTvFetcher
+import com.rysal.happytv.ui.feedback.BackHoldInstaller
 import com.rysal.happytv.ui.login.AdbLoginInjection
 import java.math.BigInteger
 import java.security.MessageDigest
@@ -55,6 +57,11 @@ class HappyTvApp : Application() {
         // #259: local crash recorder, installed first so a crash during startup is recorded too.
         // No network, nothing leaves the device. Chains to the previous handler.
         val crashRecorder = runCatching { CrashRecorder.create(this).also { it.install() } }.getOrNull()
+
+        // #267: the playback event log and reports, and the 3 second Back hold on every screen.
+        // Local files only; nothing is sent anywhere.
+        PlaybackDiagnostics.create(this)
+        BackHoldInstaller.register(this)
 
         // First and only wiring step for v1: everything on Graph then resolves
         // lazily on first access (no startup cost for code paths not taken).

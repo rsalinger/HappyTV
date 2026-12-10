@@ -171,7 +171,8 @@ class PlayerErrorCardCopyTest {
         setScreen(vm)
 
         compose.onNodeWithText("This stream is offline.").assertDoesNotExist()
-        compose.onNodeWithText(PlayerViewModel.UNSUPPORTED_FORMAT_HEADING).assertExists()
+        compose.onNodeWithText("This TV can't play this movie's video.").assertExists()
+        compose.onNodeWithText(PlayerViewModel.UNSUPPORTED_FORMAT_HEADING).assertDoesNotExist()
         // No channel list behind a movie — the card must not offer a door there.
         compose.onNodeWithText("Back to channels").assertDoesNotExist()
     }

@@ -244,6 +244,17 @@ internal fun railEntryKeyOf(entries: List<RailEntry>, override: String? = null):
         ?: entries.firstOrNull { it.isFocusable() }?.key
 }
 
+/** #293: the row Down from the title bar lands on: the first focusable rail row, whatever is selected. */
+internal fun railTopEntryKey(entries: List<RailEntry>): String? = entries.firstOrNull { it.isFocusable() }?.key
+
+/**
+ * #293: which list index the rail scrolls to before focus lands. Entering from the title bar
+ * ([fromTop]) scrolls to the very top so the first row (and any header above it) is in view;
+ * otherwise the target row's own [rowIndex].
+ */
+internal fun railEntryScrollIndex(rowIndex: Int, fromTop: Boolean): Int =
+    if (fromTop) 0 else rowIndex.coerceAtLeast(0)
+
 /**
  * #114: the rail row that takes focus when the row [removedKey] is hidden: the next focusable row, else the
  * previous one. Null when nothing else can take it (or the key is not in the rail).

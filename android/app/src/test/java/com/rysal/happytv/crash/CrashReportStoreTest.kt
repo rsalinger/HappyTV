@@ -166,4 +166,72 @@ class CrashReportStoreTest {
             assertTrue("include-only rules", it.contains("<include"))
         }
     }
+
+    // ---- #280: the external copy
+
+    private fun mirrorStore(
+        mirror: File?,
+        kinds: Set<ReportKind> = setOf(ReportKind.CRASH, ReportKind.EXIT),
+        errors: MutableList<Throwable> = mutableListOf(),
+        max: Int = 5,
+    ) = CrashReportStore(
+        dir = dir,
+        maxReports = max,
+        maxBytes = 200,
+        redact = { it.replace("SECRET", "[redacted]") },
+        mirrorDir = { mirror },
+        mirrorKinds = kinds,
+        onMirrorError = { errors += it },
+    )
+
+    @Test
+    fun `a saved report is also written, redacted and capped, to the external folder`() {
+        val ext = File(root, "ext/reports")
+        val s = mirrorStore(ext)
+        val file = s.write(ReportKind.CRASH, 1_700_000_000_000, "token SECRET " + "x".repeat(400))!!
+        val copy = File(ext, file.name)
+        assertTrue(copy.isFile)
+        assertFalse(copy.readText().contains("SECRET"))
+        assertTrue(copy.readBytes().size <= 200)
+        assertTrue(copy.readText().endsWith(CrashReportStore.TRUNCATED_NOTE))
+    }
+
+    @Test
+    fun `the external copy is pruned with the internal one and other kinds are left alone`() {
+        val ext = File(root, "ext/reports")
+        ext.mkdirs()
+        val playback = File(ext, CrashReportStore.nameFor(ReportKind.PLAYBACK, 1_600_000_000_000)).apply { writeText("p") }
+        val s = mirrorStore(ext, max = 2)
+        for (i in 1..4) s.write(ReportKind.CRASH, 1_700_000_000_000 + i * 1000L, "r$i")
+        assertEquals(s.list().map { it.file.name }.toSet(), ext.listFiles()!!.map { it.name }.toSet() - playback.name)
+        assertEquals(2, ext.listFiles()!!.count { it != playback })
+        assertTrue(playback.isFile)
+    }
+
+    @Test
+    fun `a rewrite updates the external copy`() {
+        val ext = File(root, "ext/reports")
+        val s = mirrorStore(ext)
+        val file = s.write(ReportKind.EXIT, 1_700_000_000_000, "first")!!
+        assertTrue(s.rewrite(file, "second SECRET"))
+        assertEquals("second [redacted]", File(ext, file.name).readText())
+    }
+
+    @Test
+    fun `a missing or unwritable external folder is tolerated and reported`() {
+        val errors = mutableListOf<Throwable>()
+        // No external storage.
+        assertNotNull(mirrorStore(null, errors = errors).write(ReportKind.CRASH, 1_700_000_000_000, "a"))
+        // A file where the folder should be, so it cannot be created.
+        val blocker = File(root, "blocker").apply { writeText("x") }
+        val s = mirrorStore(File(blocker, "reports"), errors = errors)
+        val file = s.write(ReportKind.CRASH, 1_700_000_001_000, "b")
+        assertNotNull(file)
+        assertEquals("b", file!!.readText())
+        assertEquals(1, errors.size)
+        // A mirror supplier that throws.
+        val throwing = CrashReportStore(dir, mirrorDir = { throw IllegalStateException("gone") }, onMirrorError = { errors += it })
+        assertNotNull(throwing.write(ReportKind.CRASH, 1_700_000_002_000, "c"))
+        assertEquals(2, errors.size)
+    }
 }

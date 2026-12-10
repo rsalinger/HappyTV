@@ -185,8 +185,7 @@ private fun verticalTarget(rows: List<GuideRow>, rowIndex: Int, keepTime: Long?)
 }
 
 /**
- * Left/Right between the dialog's buttons (visual order; the
- * disabled-looking "Remind me" is still a focus stop).
+ * Left/Right between the dialog's buttons (visual order).
  */
 fun moveDialogFocus(
     current: GuideDialogButton,

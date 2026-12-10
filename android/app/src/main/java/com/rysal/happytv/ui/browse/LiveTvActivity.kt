@@ -3,9 +3,6 @@ package com.rysal.happytv.ui.browse
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.DisposableEffect
@@ -15,10 +12,9 @@ import com.rysal.happytv.data.Graph
 import com.rysal.happytv.data.LiveTvView
 import com.rysal.happytv.perf.HtvPerf
 import com.rysal.happytv.ui.player.HostMode
-import com.rysal.happytv.ui.player.LongBackDecision
-import com.rysal.happytv.ui.player.PREVIEW_HOLD_MILLIS
-import com.rysal.happytv.ui.player.routeBack
-import com.rysal.happytv.ui.player.LongBackSequence
+import com.rysal.happytv.ui.feedback.BackHoldDelegate
+import com.rysal.happytv.ui.feedback.registerBackHold
+import com.rysal.happytv.ui.player.ModeCause
 import com.rysal.happytv.ui.player.PlaybackHost
 import com.rysal.happytv.ui.player.PlayerHandleBridge
 import com.rysal.happytv.ui.player.PlayerLaunch
@@ -50,8 +46,6 @@ class LiveTvActivity : ComponentActivity() {
 
     private lateinit var playerViewModel: PlayerViewModel
     private lateinit var host: PlaybackHost
-    private val longBack = LongBackSequence()
-
     /** Set by the playback layer: stop playback and put focus back on that channel. */
     private var longBackStop: (() -> Unit)? = null
 
@@ -75,6 +69,7 @@ class LiveTvActivity : ComponentActivity() {
             handle = playerViewModel.handle as PlayerHandleBridge,
             isFinishing = { isFinishing },
         )
+        registerBackHold(backHold)
         // A recreation that still happens (process death restore, a config change
         // configChanges does not cover) falls back to the Home path: stop, no crash.
         if (savedInstanceState != null) playerViewModel.stop()
@@ -127,35 +122,24 @@ class LiveTvActivity : ComponentActivity() {
     }
 
     /**
-     * Long-press Back stops playback in full screen, and a 2 s hold in the preview returns to it, even before the player has focus (the gap right
-     * after OK enters Full). Runs ahead of Compose; see [LongBackSequence].
+     * Back holds (#16, #66, #138, #267), ahead of Compose and before the player has focus (the gap
+     * right after OK enters Full): released before 3 seconds, a hold in full screen stops playback;
+     * a hold of 2 seconds in the preview returns to full screen at once, key still down (#294); at
+     * 3 seconds elsewhere a playback report is saved and nothing else happens. The rules are in [LongBackSequence]; the
+     * shared BackHoldInstaller feeds the key events to this delegate.
      */
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode == KeyEvent.KEYCODE_BACK && ::host.isInitialized) {
-            // #138: the preview's 2 s hold runs on a timer from the key-down.
-            when (event.action) {
-                KeyEvent.ACTION_DOWN ->
-                    if (event.repeatCount == 0 && host.mode == HostMode.Preview) {
-                        holdHandler.removeCallbacks(holdTimeout)
-                        holdHandler.postDelayed(holdTimeout, PREVIEW_HOLD_MILLIS)
-                    }
-                KeyEvent.ACTION_UP -> holdHandler.removeCallbacks(holdTimeout)
-            }
-            if (longBack.routeBack(event, host.mode) { longBackStop?.invoke() ?: host.stopPlayback() }) return true
+    private val backHold = object : BackHoldDelegate {
+        override val mode: HostMode? get() = if (::host.isInitialized) host.mode else null
+        override fun stop() {
+            longBackStop?.invoke() ?: host.stopPlayback(ModeCause.UserBack)
         }
-        return super.dispatchKeyEvent(event)
-    }
-
-    private val holdHandler = Handler(Looper.getMainLooper())
-    private val holdTimeout = Runnable {
-        if (::host.isInitialized && longBack.onHoldTimeout(host.mode) == LongBackDecision.FireReturn) {
+        override fun returnToFull() {
             holdReturn?.invoke() ?: host.enterFull()
         }
     }
 
     override fun onStop() {
         super.onStop()
-        holdHandler.removeCallbacks(holdTimeout)
         host.onActivityStopped(finishing = isFinishing)
     }
 

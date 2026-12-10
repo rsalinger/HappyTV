@@ -227,6 +227,12 @@ internal interface PlaybackEngine {
     fun prepare()
     fun clearVideoSurface()
     fun release()
+
+    /** #279: stops loading and playing, keeping the media so a later [prepare] starts again. */
+    fun stop() {}
+
+    /** #279: a retry after a live stall: reconnect from scratch at the live edge, not the stalled position. */
+    fun reconnectAtLiveEdge() = prepare()
 }
 
 /** The production [PlaybackEngine]: Media3, one player per launch. */
@@ -257,6 +263,14 @@ internal class ExoPlayerEngine(
     override fun seekTo(positionMillis: Long) = player.seekTo(positionMillis)
 
     override fun prepare() = player.prepare()
+
+    override fun stop() = player.stop()
+
+    override fun reconnectAtLiveEdge() {
+        player.stop()
+        player.seekToDefaultPosition()
+        player.prepare()
+    }
 
     override fun clearVideoSurface() = player.clearVideoSurface()
 

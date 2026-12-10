@@ -332,6 +332,33 @@ internal fun railReturnTarget(
     else -> RailReturn.FirstRow
 }
 
+/** Where the D-pad goes when Back brings the viewer from full screen to the list (#292). */
+internal sealed interface BackFocusTarget {
+    /** The playing channel's own row or cell. */
+    data class PlayingRow(val id: String) : BackFocusTarget
+
+    /** The first row of the list shown, whatever was focused before. */
+    data object FirstRow : BackFocusTarget
+}
+
+/**
+ * The playing channel's row when it is in the rows shown, the first row otherwise. A channel that
+ * Search opened has no focus history in this list, so a channel outside the list never returns to a
+ * stale row. */
+internal fun backFocusTarget(
+    playingId: String?,
+    channelIds: Sequence<String>,
+): BackFocusTarget =
+    if (playingId != null && channelIds.any { it == playingId }) BackFocusTarget.PlayingRow(playingId)
+    else BackFocusTarget.FirstRow
+
+/**
+ * Entry focus is not asked for while the player covers the screen: nothing can take it there, and
+ * the failed request fanned the rail out over the list, so the Back that followed (Live TV opened
+ * from Search starts in full screen) could not reach any row (#292). Back's own restore places it.
+ */
+internal fun entryFocusWaitsForBack(fullScreen: Boolean): Boolean = fullScreen
+
 @Composable
 private fun LiveTvContent(
     state: LiveTvUiState,
@@ -458,6 +485,8 @@ private fun LiveTvContent(
     // Row to hand rail focus to instead of the selected one (a closed category menu).
     var railFocusOverride by remember { mutableStateOf<String?>(null) }
     var railFocusTick by remember { mutableIntStateOf(0) }
+    // #293: Down from the title bar enters the rail at its first row, scrolled to the top.
+    var railEntryFromTop by remember { mutableStateOf(false) }
     var listFocusTick by remember { mutableIntStateOf(0) }
     val railEntry = remember { FocusRequester() }
     val listFocus = remember { FocusRequester() }
@@ -476,14 +505,19 @@ private fun LiveTvContent(
         if (railFocusTick == 0) return@LaunchedEffect
         val items = currentState.categories
         val key = railEntryKey(items, railFocusOverride)
+        val fromTop = railEntryFromTop
         railListState.scrollRailTo(
-            items.indexOfFirst { it.key == key }.coerceAtLeast(0),
-            keepScroll = railFocusOverride != null,
+            railEntryScrollIndex(items.indexOfFirst { it.key == key }, fromTop),
+            keepScroll = railFocusOverride != null && !fromTop,
         )
         // Success is focus really being in the rail: a request that finds no
         // composed row yet does nothing, and does not throw. Bounded by time.
-        if (awaitFocus(landed = { railHasFocus }, request = { railEntry.tryRequest() })) {
-            railFocusOverride = null
+        try {
+            if (awaitFocus(landed = { railHasFocus }, request = { railEntry.tryRequest() })) {
+                railFocusOverride = null
+            }
+        } finally {
+            railEntryFromTop = false
         }
     }
     // First channel: the list container's requester finds its first focusable
@@ -525,6 +559,7 @@ private fun LiveTvContent(
         if (entryFocusDone || !bodyReady) return@LaunchedEffect
         entryFocusDone = true
         withFrameNanos { }
+        if (entryFocusWaitsForBack(playback?.fullActive == true)) return@LaunchedEffect
         val shown = currentState
         when {
             // Nothing picked yet: the rail has the D-pad, even when it is permanent.
@@ -638,7 +673,14 @@ private fun LiveTvContent(
                 }
             }
         }
-        restoreRowId = id?.takeIf { wanted -> currentState.channels.any { it.stream.id == wanted } }
+        val backTarget = backFocusTarget(id, currentState.channels.asSequence().map { it.stream.id })
+        restoreRowId = (backTarget as? BackFocusTarget.PlayingRow)?.id
+        if (restoreRowId != null && !keepOpen && railOpen) railOpen = false
+        if (restoreRowId == null && !host.restoreJump) {
+            // #292: a channel outside this list (Search opened it) starts the list from its first row.
+            focusedChannelId.value = null
+            focusedGuide.value = null
+        }
         val landed = restoreRowId != null &&
             awaitFocus(timeoutMs = if (host.restoreJump) JUMP_GUIDE_TIMEOUT_MILLIS / 2 else FOCUS_WAIT_TIMEOUT_MS, landed = { channelsHaveFocus }, request = { menuRowFocus.tryRequest() })
         jumpInFlight = false
@@ -854,7 +896,11 @@ private fun LiveTvContent(
                     } else {
                         if (event.type == KeyEventType.KeyDown) {
                             when {
-                                overlayShown -> railFocusTick++
+                                overlayShown -> {
+                                    railFocusOverride = railTopEntryKey(currentState.categories)
+                                    railEntryFromTop = true
+                                    railFocusTick++
+                                }
                                 guideShown && guide?.isEmptyState == false -> guideEntryTick++
                                 else -> listFocusTick++
                             }
@@ -1350,6 +1396,9 @@ internal fun railEntryKey(items: List<LiveCategoryItem>, override: String? = nul
     return items.firstOrNull { it.isSelectedRow() }?.key
         ?: items.firstOrNull { it.isRailRow() }?.key
 }
+
+/** #293: the row Down from the title bar lands on: the first focusable rail row (Favorites when it leads). */
+internal fun railTopEntryKey(items: List<LiveCategoryItem>): String? = items.firstOrNull { it.isRailRow() }?.key
 
 /**
  * #114: the rail row that takes focus when the category [categoryId] is hidden (the next row, else the

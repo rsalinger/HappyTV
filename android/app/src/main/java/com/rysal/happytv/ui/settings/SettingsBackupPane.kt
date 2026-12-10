@@ -74,7 +74,7 @@ object BackupPaneCopy {
             "On the next screen, find HappyTV in the list and turn it on."
     /** #259: the same permission, asked for to save crash reports. */
     const val EXPLAIN_ACCESS_CRASH_REPORTS =
-        "HappyTV needs access to files to save crash reports to the HappyTV folder. " +
+        "HappyTV needs access to files to save reports to the HappyTV folder. " +
             "If the next screen opens, find HappyTV in the list and turn it on."
     const val NEEDS_ACCESS_LEGACY = "Needs permission to use files. Press OK to allow it."
 }
@@ -83,9 +83,10 @@ object BackupPaneCopy {
 object CrashReportsCopy {
     const val LAST_CRASH = "Last crash"
     const val NO_CRASHES = "No crashes recorded"
-    const val SAVE = "Save crash reports"
-    const val SAVE_CAPTION = "Copy them to this TV or a USB drive. HappyTV never sends them anywhere."
-    const val SAVE_CAPTION_NONE = "There are no crash reports to save."
+    /** #267: the row also copies playback reports, so it no longer says "crash". */
+    const val SAVE = "Save reports"
+    const val SAVE_CAPTION = "Copy crash and playback reports to this TV or a USB drive. HappyTV never sends them anywhere."
+    const val SAVE_CAPTION_NONE = "There are no reports to save."
 }
 
 /** Backup — design: the same rows as every pane; the work happens in the overlays below. */
@@ -214,7 +215,7 @@ internal fun BackupOverlay(
             title = when (step.action) {
                 BackupAction.BACKUP -> "Back up to"
                 BackupAction.RESTORE -> "Restore from"
-                BackupAction.SAVE_CRASH_REPORTS -> "Save crash reports to"
+                BackupAction.SAVE_CRASH_REPORTS -> "Save reports to"
             },
             body = if (step.locations.none { it.isDrive }) "Plug in a USB drive to save to it." else "Choose where HappyTV keeps backups.",
             rows = step.locations.map { Triple(it.label, it.pathLabel, { viewModel.chooseLocation(step.action, it) }) },

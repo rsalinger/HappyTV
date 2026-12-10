@@ -89,6 +89,8 @@ import com.rysal.happytv.ui.browse.formatCount
 import com.rysal.happytv.ui.browse.htvClickableSurface
 import com.rysal.happytv.ui.browse.offsetPx
 import com.rysal.happytv.ui.browse.railEntryKeyOf
+import com.rysal.happytv.ui.browse.railEntryScrollIndex
+import com.rysal.happytv.ui.browse.railTopEntryKey
 import com.rysal.happytv.ui.browse.railKeyAfterHide
 import com.rysal.happytv.ui.browse.scrollRailTo
 import com.rysal.happytv.ui.focus.awaitFocus
@@ -161,6 +163,8 @@ fun CatalogScreen(
     var screenHasFocus by remember { mutableStateOf(false) }
     var pendingSelect by remember { mutableStateOf<String?>(null) }
     var railFocusOverride by remember { mutableStateOf<String?>(null) }
+    // #293: Down from the title bar enters the rail at its first row, scrolled to the top.
+    var railEntryFromTop by remember { mutableStateOf(false) }
     var railFocusTick by remember { mutableIntStateOf(0) }
     var gridFocusTick by remember { mutableIntStateOf(0) }
     var moreMenuOpen by remember { mutableStateOf(false) }
@@ -189,12 +193,17 @@ fun CatalogScreen(
         if (railFocusTick == 0) return@LaunchedEffect
         val rows = currentEntries
         val key = railEntryKeyOf(rows, railFocusOverride)
+        val fromTop = railEntryFromTop
         railListState.scrollRailTo(
-            rows.indexOfFirst { it.key == key }.coerceAtLeast(0),
-            keepScroll = railFocusOverride != null,
+            railEntryScrollIndex(rows.indexOfFirst { it.key == key }, fromTop),
+            keepScroll = railFocusOverride != null && !fromTop,
         )
-        if (awaitFocus(landed = { railHasFocus }, request = { railEntry.tryRequest() })) {
-            railFocusOverride = null
+        try {
+            if (awaitFocus(landed = { railHasFocus }, request = { railEntry.tryRequest() })) {
+                railFocusOverride = null
+            }
+        } finally {
+            railEntryFromTop = false
         }
     }
 
@@ -363,7 +372,13 @@ fun CatalogScreen(
                         false
                     } else {
                         if (event.type == KeyEventType.KeyDown) {
-                            if (overlayShown || items.isEmpty()) railFocusTick++ else gridFocusTick++
+                            if (overlayShown || items.isEmpty()) {
+                                railFocusOverride = railTopEntryKey(currentEntries)
+                                railEntryFromTop = true
+                                railFocusTick++
+                            } else {
+                                gridFocusTick++
+                            }
                         }
                         true
                     }

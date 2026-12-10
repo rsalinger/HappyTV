@@ -157,7 +157,7 @@ fun infoBandNoGuide(channelLine: String): InfoBandUi =
 
 // ---------------------------------------------------------------- dialog
 
-enum class GuideDialogButton { WATCH_NOW, WATCH_FROM_START, REMIND }
+enum class GuideDialogButton { WATCH_NOW, WATCH_FROM_START }
 
 /** The program-details dialog's rendered model. */
 data class GuideDialogUi(
@@ -171,9 +171,14 @@ data class GuideDialogUi(
     val metaLine: String,
     /** 0f..1f progress through the program, non-null only when on now. */
     val progressFraction: Float?,
-    /** Buttons in visual order; the dialog focuses [initialButton] first. */
+    /**
+     * Buttons in visual order; the dialog focuses [initialButton] first. Empty for a
+     * program that has not started (nothing to watch yet): the dialog then holds focus
+     * itself and Back closes it.
+     */
     val buttons: List<GuideDialogButton>,
-    val initialButton: GuideDialogButton,
+    /** Null when [buttons] is empty. */
+    val initialButton: GuideDialogButton?,
 )
 
 // ------------------------------------------------------------ formatting
@@ -381,7 +386,6 @@ fun dialogFor(
     if ((state == GuideProgramState.LIVE || state == GuideProgramState.ENDED) && channel.hasReplay) {
         buttons += GuideDialogButton.WATCH_FROM_START
     }
-    if (state == GuideProgramState.FUTURE) buttons += GuideDialogButton.REMIND
 
     return GuideDialogUi(
         channel = channel,
@@ -398,14 +402,10 @@ fun dialogFor(
             null
         },
         buttons = buttons,
-        // Live focuses Watch now, past focuses Watch from the start, future
-        // focuses Remind me - whichever exists (a dialog for an ended x
-        // no-replay program is unreachable: not focusable).
-        initialButton = when {
-            GuideDialogButton.WATCH_NOW in buttons -> GuideDialogButton.WATCH_NOW
-            GuideDialogButton.WATCH_FROM_START in buttons -> GuideDialogButton.WATCH_FROM_START
-            else -> buttons.firstOrNull() ?: GuideDialogButton.REMIND
-        },
+        // Live focuses Watch now, past focuses Watch from the start; a future
+        // program has no button (the dialog holds focus). An ended x no-replay
+        // program never opens a dialog: it is not focusable.
+        initialButton = buttons.firstOrNull(),
     )
 }
 

@@ -46,7 +46,6 @@ class RecentChannelsRepositoryTest {
             seriesInfo = { _, _ -> null },
             recentChannelDao = db.recentChannelDao(),
             hiddenChannelDao = db.hiddenChannelDao(),
-            categoryDao = db.categoryDao(),
             clock = { now },
         )
     }
@@ -81,10 +80,10 @@ class RecentChannelsRepositoryTest {
     }
 
     @Test
-    fun `newest first, without the current, hidden, hidden-category and missing channels`() = runBlocking {
+    fun `newest first, without the current, hidden and missing channels, while hidden-category channels stay`() = runBlocking {
         seed()
         val recents = db.recentChannelDao()
-        // Oldest to newest: e, gone, d, c, b, a, cur (b is hidden, d is in a hidden category).
+        // Oldest to newest: e, gone, d, c, b, a, cur (b is hidden, d is in a hidden category and stays).
         recents.recordWatch("e", 1)
         recents.recordWatch("gone", 2)
         recents.recordWatch("d", 3)
@@ -96,11 +95,11 @@ class RecentChannelsRepositoryTest {
 
         val cards = repo.recentChannels(currentStreamId = "c", nowUtcMillis = now)
 
-        assertEquals(listOf("a", "e"), cards.map { it.streamId })
+        assertEquals(listOf("a", "d", "e"), cards.map { it.streamId })
         assertEquals("Morning Report", cards[0].programTitle)
         assertEquals(0.5f, cards[0].progressFraction(now)!!, 0.001f)
-        assertFalse(cards[1].hasGuide)
-        assertNull(cards[1].progressFraction(now))
+        assertFalse(cards[2].hasGuide)
+        assertNull(cards[2].progressFraction(now))
     }
 
     @Test

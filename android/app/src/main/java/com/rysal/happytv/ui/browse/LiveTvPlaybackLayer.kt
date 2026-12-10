@@ -26,6 +26,7 @@ import com.rysal.happytv.ui.player.BackKeyGate
 import com.rysal.happytv.ui.player.ChannelListSource
 import com.rysal.happytv.ui.player.ChannelNeighbours
 import com.rysal.happytv.ui.player.LiveChannelStepper
+import com.rysal.happytv.ui.player.ModeCause
 import com.rysal.happytv.ui.player.playerRepository
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rysal.happytv.data.Graph
@@ -157,6 +158,7 @@ internal fun LiveTvPlaybackLayer(
             dimmed = buffering,
             visible = mode != HostMode.Idle,
             overlayHidden = mode == HostMode.Preview && livePlayback.overlayOpen,
+            fullScreen = mode == HostMode.Full,
             modifier = if (mode == HostMode.Full) {
                 Modifier.fillMaxSize()
             } else {
@@ -188,7 +190,7 @@ internal fun LiveTvPlaybackLayer(
                 },
                 onStopFromCard = {
                     val id = host.playingStreamId
-                    host.stopPlayback()
+                    host.stopPlayback(ModeCause.UserBack)
                     livePlayback.requestRestore(id)
                 },
             )

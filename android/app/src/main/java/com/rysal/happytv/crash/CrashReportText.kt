@@ -17,6 +17,21 @@ data class ReportEnvironment(
     val pid: Int,
 )
 
+/** How a playback report came to be written (#267). */
+sealed interface PlaybackTrigger {
+    val label: String
+
+    /** The viewer held Back for 3 seconds. */
+    data object Manual : PlaybackTrigger {
+        override val label = "manual (Back held for 3 seconds)"
+    }
+
+    /** The app saved it without a key press; [reason] is a short fixed phrase such as "retrying". */
+    data class Automatic(val reason: String) : PlaybackTrigger {
+        override val label = "automatic ($reason)"
+    }
+}
+
 /** Builds the text of a report. Everything returned has been through [ReportRedactor]. */
 object CrashReportText {
 
@@ -74,6 +89,39 @@ object CrashReportText {
         }
         return out.toString()
     }
+
+    /**
+     * #267: the playback report. [events] are the recent playback event log (redacted when they
+     * were logged, and again here with the values known now); [logLines] are the app's recent
+     * logcat lines, or null when unavailable.
+     */
+    fun playback(
+        millis: Long,
+        env: ReportEnvironment,
+        trigger: PlaybackTrigger,
+        events: List<PlaybackEvent>,
+        logLines: List<String>?,
+    ): String {
+        val out = header("playback report", millis, env)
+        out.appendLine("Trigger: ${trigger.label}")
+        out.appendLine()
+        out.appendLine("Playback events (${events.size}, oldest first; times are UTC)")
+        if (events.isEmpty()) out.appendLine("(none recorded)")
+        for (event in events) {
+            out.appendLine(ReportRedactor.redact("${timeOfDay(event.timeMillis)} ${event.text}"))
+        }
+        out.appendLine()
+        if (logLines.isNullOrEmpty()) {
+            out.append("$LOG_HEADING: not available")
+        } else {
+            out.appendLine("$LOG_HEADING (${logLines.size}, this app's own log, read when the report was saved)")
+            logLines.forEach { out.appendLine(ReportRedactor.redact(it)) }
+        }
+        return out.toString().trimEnd('\n')
+    }
+
+    private fun timeOfDay(millis: Long): String =
+        SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date(millis))
 
     /** A note for the report written when the platform has no exit reasons (below Android 11). */
     const val NO_EXIT_REASONS = "Exit reasons: not available below Android 11 (API 30)"

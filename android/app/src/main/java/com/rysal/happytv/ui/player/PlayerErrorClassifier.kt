@@ -1,6 +1,11 @@
+@file:OptIn(androidx.media3.common.util.UnstableApi::class)
+@file:androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
+
 package com.rysal.happytv.ui.player
 
+import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import com.rysal.happytv.data.network.InsecureRedirectException
+
 /**
  * F-68 — what the player error card is allowed to say.
  *
@@ -53,11 +58,14 @@ import com.rysal.happytv.data.network.InsecureRedirectException
  *
  * ## Note on `4003` (DECODING_FAILED)
  *
- * Deliberately **not** a capability code. It means a decoder that was
- * created and had been working failed mid-stream, which is what a corrupt
- * frame or a flaky feed looks like. It keeps the normal retry-then-offline
- * path. A decoder wall that arrives under a neighbouring code is still
- * caught through the `DecoderInitializationException` cause-chain marker.
+ * Not a capability code on its own. It means a decoder that was created
+ * failed mid-stream, which is what a corrupt frame or a flaky feed looks
+ * like, and it keeps the normal retry-then-offline path. The one exception
+ * (#272): when the video being played is flagged exceeds-capabilities (8K
+ * H.264, High 10, 4K HEVC on a box that cannot do it), the failure is the
+ * device and not the feed, so it is a capability wall on the first error.
+ * A decoder wall that arrives under a neighbouring code is still caught
+ * through the `DecoderInitializationException` cause-chain check.
  */
 internal object PlayerErrorClassifier {
 
@@ -111,11 +119,15 @@ internal object PlayerErrorClassifier {
      * @param cause the exception's cause chain, when the platform supplied
      *   one; a `DecoderInitializationException` in here is a decoder wall
      *   regardless of the outer code.
+     * @param videoExceedsCapabilities #272: the selected video track is flagged as past this
+     *   device's capabilities; turns a 4003 decoding failure into a capability wall.
      */
-    fun classify(errorCode: Int?, cause: Throwable?): PlayerFailure =
+    fun classify(errorCode: Int?, cause: Throwable?, videoExceedsCapabilities: Boolean = false): PlayerFailure =
         if (cause?.isInsecureRedirect() == true) {
             PlayerFailure.InsecureRedirect
         } else if (errorCode in CAPABILITY_ERROR_CODES || cause?.isDecoderInitialization() == true) {
+            PlayerFailure.UnsupportedFormat
+        } else if (errorCode == ERROR_CODE_DECODING_FAILED && videoExceedsCapabilities) {
             PlayerFailure.UnsupportedFormat
         } else {
             PlayerFailure.StreamUnavailable
@@ -135,24 +147,19 @@ internal object PlayerErrorClassifier {
     /**
      * Walk the cause chain for a `DecoderInitializationException`.
      *
-     * Matched by class **name** on purpose: the class lives in
-     * `androidx.media3.exoplayer.mediacodec`, an `@UnstableApi` type that
-     * would otherwise drag the whole ExoPlayer artifact into this file's
-     * signature — and this classifier has to stay constructible from a plain
-     * JVM unit test with no Media3 runtime (the ViewModel test suite does
-     * exactly that). Media3's own renderer nests this exception, never a
-     * subclass, so the name is a stable marker.
+     * An `is` check on the Media3 type (#272), not the class name: R8 renames that class in the
+     * benchmark and release builds, so a name match never fires there while an `is` check is
+     * rewritten along with the class.
      */
     private fun Throwable.isDecoderInitialization(): Boolean {
         var current: Throwable? = this
         val seen = HashSet<Throwable>()
         while (current != null && seen.add(current)) {
-            if (current::class.java.name == DECODER_INIT_EXCEPTION) return true
+            if (current is MediaCodecRenderer.DecoderInitializationException) return true
             current = current.cause
         }
         return false
     }
 
-    private const val DECODER_INIT_EXCEPTION =
-        "androidx.media3.exoplayer.mediacodec.MediaCodecRenderer\$DecoderInitializationException"
+    private const val ERROR_CODE_DECODING_FAILED = 4003
 }

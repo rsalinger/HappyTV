@@ -41,6 +41,8 @@ object ReportRedactor {
 
     private val AUTH_HEADER = Regex("""(authorization\s*[:=]\s*)(?:basic|bearer)?\s*[^\s,;]+""", RegexOption.IGNORE_CASE)
 
+    private val SERVER_PORT = Regex("""<server>:\d{1,5}""")
+
     private val URL_QUERY = Regex("""(https?://[^\s?#"'<>]+)\?[^\s"'<>]*""", RegexOption.IGNORE_CASE)
 
     fun redact(text: String): String = redact(text, ChannelLogoGuard.secrets, knownHost)
@@ -82,6 +84,8 @@ object ReportRedactor {
         }
         val h = host?.trim().orEmpty()
         if (h.length >= MIN_SECRET_LENGTH) out = out.replace(h, "<server>", ignoreCase = true)
+        // The port belongs to the server: "<server>:8080" is just "<server>" (#267).
+        out = SERVER_PORT.replace(out, "<server>")
         out = PlayerUrlBuilder.redactCredentials(out)
         out = LOOSE_PATH.replace(out, "$1***/***")
         out = KEY_VALUE.replace(out) { it.groupValues[1] + "=" + MASK }

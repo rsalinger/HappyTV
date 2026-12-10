@@ -36,6 +36,27 @@ class ReportRedactorTest {
         }
     }
 
+    // ------------------------------------------------------------ port (#267)
+
+    @Test
+    fun `the port folds into the server placeholder, the numeric stream id stays`() {
+        val out = ReportRedactor.redact("GET http://$host:8080/live/$user/$pass/1234.m3u8 200", listOf(user, pass), host)
+        assertEquals("GET http://<server>/live/***/***/1234.m3u8 200", out)
+        assertFalse(out.contains("8080"))
+    }
+
+    @Test
+    fun `the port is folded for https, bare host and port, and several on one line`() {
+        val out = ReportRedactor.redact("connect $host:443 then https://$host:8443/movie/$user/$pass/55.mkv", listOf(user, pass), host)
+        assertEquals("connect <server> then https://<server>/movie/***/***/55.mkv", out)
+    }
+
+    @Test
+    fun `a number after other text is not taken for a port`() {
+        val out = ReportRedactor.redact("retry attempt n=3 after 20s at 12:30", listOf(user, pass), host)
+        assertEquals("retry attempt n=3 after 20s at 12:30", out)
+    }
+
     // ------------------------------------------------------------ path form
 
     @Test

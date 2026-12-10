@@ -135,7 +135,7 @@ class SettingsVerticalFocusTest {
     @Test
     fun aboutPane_visitsEveryRowInOrder() = walk(
         SettingsSection.ABOUT,
-        listOf("Version", "Build", "Last crash", "Save crash reports", "Your data", "Reset to defaults"),
+        listOf("Version", "Build", "Last crash", "Save reports", "Your data", "Reset to defaults"),
     )
 
     @Test

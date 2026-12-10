@@ -21,9 +21,8 @@ class RecentChannelsTest {
         current: String? = "cur",
         lineup: Map<String, LiveStream> = recent.associateWith { stream(it) },
         hiddenChannels: Set<String> = emptySet(),
-        hiddenCategories: Set<String> = emptySet(),
         cap: Int = RECENT_CHANNELS_MAX,
-    ) = RecentChannels.select(recent, current, lineup, hiddenChannels, hiddenCategories, cap).map { it.id }
+    ) = RecentChannels.select(recent, current, lineup, hiddenChannels, cap).map { it.id }
 
     // ------------------------------------------------------------ selection
 
@@ -44,9 +43,16 @@ class RecentChannelsTest {
     }
 
     @Test
-    fun `leaves out channels in hidden categories`() {
+    fun `keeps channels whatever their category`() {
         val l = mapOf("a" to stream("a", "1"), "b" to stream("b", "9"), "c" to stream("c", "1"))
-        assertEquals(listOf("a", "c"), select(listOf("a", "b", "c"), lineup = l, hiddenCategories = setOf("9")))
+        assertEquals(listOf("a", "b", "c"), select(listOf("a", "b", "c"), lineup = l))
+    }
+
+    @Test
+    fun `a hidden channel stays out and the rules for current, repeats and cap hold`() {
+        val l = mapOf("cur" to stream("cur", "9"), "a" to stream("a", "9"), "b" to stream("b", "9"), "c" to stream("c", "9"), "d" to stream("d", "9"))
+        assertEquals(listOf("b"), select(listOf("a", "b"), lineup = l, hiddenChannels = setOf("a")))
+        assertEquals(listOf("a", "b"), select(listOf("cur", "a", "gone", "a", "b", "c", "d"), lineup = l, cap = 2))
     }
 
     @Test

@@ -14,6 +14,9 @@ enum class ReportKind(val prefix: String) {
 
     /** An abnormal exit the system recorded (ANR, native crash, low memory), read at launch. */
     EXIT("exit"),
+
+    /** #267: the recent playback event log and logcat, saved automatically or by holding Back. */
+    PLAYBACK("playback"),
 }
 
 /** One report file on disk. [timeMillis] comes from the file name. */
@@ -36,6 +39,15 @@ class CrashReportStore(
     private val maxBytes: Int = MAX_BYTES,
     /** Applied to a report's text when it leaves the folder (copy). Production passes [ReportRedactor.redact] so the values known by then are used. */
     private val redact: (String) -> String = { it },
+    /**
+     * #280: where the external copy goes (`getExternalFilesDir(null)/reports/` in production), or null
+     * when there is none. Resolved at each save because external storage can be absent.
+     */
+    private val mirrorDir: () -> File? = { null },
+    /** The kinds this store keeps; mirror files of these kinds that the internal folder no longer holds are deleted. */
+    private val mirrorKinds: Set<ReportKind> = ReportKind.entries.toSet(),
+    /** Told about a failed external copy (never thrown). Production logs it. */
+    private val onMirrorError: (Throwable) -> Unit = { },
 ) {
 
     /**
@@ -47,6 +59,7 @@ class CrashReportStore(
         val file = uniqueFile(kind, timeMillis)
         file.writeBytes(capped(text))
         prune()
+        mirrorWrite(file.name, text)
         file
     } catch (e: Throwable) {
         null
@@ -60,6 +73,7 @@ class CrashReportStore(
             file.writeBytes(capped(text))
             temp.delete()
         }
+        mirrorWrite(file.name, text)
         true
     } catch (e: Throwable) {
         false
@@ -97,6 +111,32 @@ class CrashReportStore(
         list().drop(maxReports).forEach { it.file.delete() }
         // Half-written temp files from an interrupted rewrite.
         dir.listFiles { f -> f.name.endsWith(".tmp") }?.forEach { it.delete() }
+    }
+
+    /**
+     * #280: copies the redacted text to the external folder so `adb shell` can read it on builds
+     * where `run-as` is refused. Same size cap; a failure is reported and ignored. Called after the
+     * internal write and prune, so the internal list is the truth for what to keep.
+     */
+    private fun mirrorWrite(name: String, text: String) {
+        try {
+            val folder = mirrorDir() ?: return
+            if (!folder.isDirectory && !folder.mkdirs() && !folder.isDirectory) {
+                throw IOException("cannot create the external folder")
+            }
+            File(folder, name).writeBytes(capped(redact(text)))
+            val keep = list().map { it.file.name }.toSet()
+            folder.listFiles().orEmpty().forEach { f ->
+                val kind = parse(f)?.kind
+                if (kind != null && kind in mirrorKinds && f.name !in keep) f.delete()
+            }
+        } catch (e: Throwable) {
+            try {
+                onMirrorError(e)
+            } catch (ignored: Throwable) {
+                // never throw from here
+            }
+        }
     }
 
     private fun uniqueFile(kind: ReportKind, timeMillis: Long): File {

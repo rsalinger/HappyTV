@@ -53,6 +53,10 @@ class PlayerViewModel(
     /** What is being played; replaced by [start] when the host zaps. */
     private var current: PlayerLaunch = launch ?: IDLE_LAUNCH
 
+    /** #267: what is playing, for the playback event log: kind and provider id only, never a URL, title or name. */
+    internal fun describeForLog(): String =
+        "kind=${if (current.isReplay) "REPLAY" else current.streamType.name} id=${current.streamId}"
+
     private var loadJob: Job? = null
 
     private val _recentChannels = MutableStateFlow<List<RecentChannelCard>>(emptyList())
@@ -371,11 +375,13 @@ class PlayerViewModel(
             _state.value = PlayerUiState.StreamNotFound
             return
         }
-        Log.i(TAG, "loadLive: found stream id=${stream.id} name=${stream.name} num=${stream.num} " +
-            "tvArchive=${stream.tvArchive} epgChannelId=${stream.epgChannelId}")
+        // #267: no channel name here; the playback report copies recent log lines and must not carry names.
+        Log.i(TAG, "loadLive: found stream id=${stream.id} num=${stream.num} " +
+            "tvArchive=${stream.tvArchive} hasEpgId=${stream.epgChannelId != null}")
         val now = clock()
         val nowNext = stream.epgChannelId?.let {
-            Log.i(TAG, "loadLive: querying nowNext for epgChannelId=$it")
+            // The EPG id is name-like (#267): never logged.
+            Log.i(TAG, "loadLive: querying nowNext")
             repository.nowNext(it, now)
         }
         Log.i(TAG, "loadLive: nowNext=$nowNext")
@@ -650,8 +656,25 @@ class PlayerViewModel(
         }
     }
 
-    /** Track info arrived from `Player.Listener.onTracksChanged`; null hides the button. */
-    fun onTracks(tracks: PlayerTracks?) = updateContent { it.copy(tracks = tracks) }
+    /**
+     * Track info arrived from `Player.Listener.onTracksChanged`; null hides the button.
+     *
+     * #272: [support] is what this device can do with the stream's video. When the stream has video
+     * and none of it is playable here, Media3 has skipped it and audio would play over a blank
+     * picture, so this goes to [PlayerUiState.UnsupportedFormat]. The latest report wins, so
+     * adaptive variants that arrive in several passes only end here when none is playable.
+     */
+    internal fun onTracks(tracks: PlayerTracks?, support: TrackSupport = TrackSupport.Unknown) {
+        trackSupport = support
+        updateContent { it.copy(tracks = tracks) }
+        if (support.noPlayableVideo) {
+            Log.w(TAG, "onTracks: video present but none playable on this device; going to UnsupportedFormat")
+            showUnsupportedFormat()
+        }
+    }
+
+    /** #272: the latest video support report, read by [onStreamError] for the exceeds-capabilities case. */
+    private var trackSupport: TrackSupport = TrackSupport.Unknown
 
     /**
      * `Player.Listener.onPlayerError` — snackbar "Retrying…" and a re-prepare,
@@ -669,10 +692,16 @@ class PlayerViewModel(
      */
     fun onStreamError(error: Throwable? = null, errorCode: Int? = null) {
         val now = clock()
+        // #279: a card is final. A late error (ExoPlayer's own 2001 can arrive well after the
+        // watchdog gave up) must not retry, re-count or change the card; Try again starts afresh.
+        if (_state.value.isTerminalCard()) {
+            Log.i(TAG, "onStreamError: ignored under a terminal card")
+            return
+        }
         watchTimer.onFailure()
         Log.w(TAG, "onStreamError: error=$error errorCode=$errorCode " +
             "errors=${streamErrorTimes.size}")
-        val failure = PlayerErrorClassifier.classify(errorCode, error)
+        val failure = PlayerErrorClassifier.classify(errorCode, error, trackSupport.selectedVideoExceedsCapabilities)
         if (failure == PlayerErrorClassifier.PlayerFailure.InsecureRedirect) {
             Log.w(TAG, "onStreamError: insecure redirect refused; going to InsecureRedirect without retrying")
             showInsecureRedirect()
@@ -684,6 +713,28 @@ class PlayerViewModel(
             showUnsupportedFormat()
             return
         }
+        // A live stream resumed at a stale position is never wanted: live retries rejoin the edge.
+        val retry = if (currentContent()?.mode == PlaybackMode.Live) PlayerEffect.RetryAtLiveEdge else PlayerEffect.RetryPrepare
+        spendRetry(retry, now)
+    }
+
+    /**
+     * #279: the host's stall watchdog fired (live playback sat in BUFFERING for
+     * [StallPolicy.STALL_TIMEOUT_MILLIS] with no player error). It counts as one failed attempt
+     * against the same budget as a player error: "Retrying…" and a reconnect at the live edge,
+     * or the offline card once the budget is spent. Ignored unless live content is ready, so a
+     * late fire after a stop, a zap or an error card does nothing.
+     */
+    fun onStreamStall() {
+        val content = currentContent() ?: return
+        if (content.mode != PlaybackMode.Live) return
+        watchTimer.onFailure()
+        Log.w(TAG, "onStreamStall: errors=${streamErrorTimes.size}")
+        spendRetry(PlayerEffect.RetryAtLiveEdge, clock())
+    }
+
+    /** One failed attempt: the third inside the window is the offline card, otherwise [retry] is sent. */
+    private fun spendRetry(retry: PlayerEffect, now: Long) {
         streamErrorTimes.removeAll { it < now - ERROR_WINDOW_MILLIS }
         streamErrorTimes += now
         if (streamErrorTimes.size >= MAX_ERRORS_IN_WINDOW) {
@@ -693,7 +744,7 @@ class PlayerViewModel(
             return
         }
         _message.value = RETRYING_MESSAGE
-        viewModelScope.launch { _effects.send(PlayerEffect.RetryPrepare) }
+        viewModelScope.launch { _effects.send(retry) }
     }
 
     /**
@@ -1120,6 +1171,28 @@ class PlayerViewModel(
         const val UNSUPPORTED_FORMAT_BODY =
             "The channel uses a video format this TV doesn't support. Try another channel."
 
+        /** #276: the unsupported-format heading and body name what was playing. */
+        fun unsupportedFormatHeading(content: PlayerContent): String =
+            when (unsupportedFormatNoun(content)) {
+                "channel" -> UNSUPPORTED_FORMAT_HEADING
+                else -> "This TV can't play this ${unsupportedFormatNoun(content)}'s video."
+            }
+
+        fun unsupportedFormatBody(content: PlayerContent): String {
+            val noun = unsupportedFormatNoun(content)
+            return if (noun == "channel") {
+                UNSUPPORTED_FORMAT_BODY
+            } else {
+                "This $noun uses a video format this TV doesn't support. Try another $noun."
+            }
+        }
+
+        private fun unsupportedFormatNoun(content: PlayerContent): String = when {
+            content.isEpisode -> "episode"
+            content.mode == PlaybackMode.Movie -> "movie"
+            else -> "channel"
+        }
+
         /** Rolling program window when the EPG has nothing for this channel. */
         const val ROLLING_WINDOW_HALF = 15L * 60L * 1000L
 
@@ -1171,6 +1244,13 @@ sealed interface PlayerUiState {
      */
     data class InsecureRedirect(val content: PlayerContent) : PlayerUiState
 }
+
+/**
+ * #279: the states whose card is final until the viewer acts (Try again, Back): the engine is stopped
+ * under them and nothing may retry, re-arm the stall watchdog or change the card.
+ */
+internal fun PlayerUiState.isTerminalCard(): Boolean =
+    this is PlayerUiState.Offline || this is PlayerUiState.UnsupportedFormat || this is PlayerUiState.InsecureRedirect
 
 enum class PlaybackMode { Live, Movie, Replay }
 
@@ -1289,6 +1369,9 @@ data class PlayerTrackOption(
 sealed interface PlayerEffect {
     /** Re-prepare after a stream error. */
     data object RetryPrepare : PlayerEffect
+
+    /** #279: a live retry (a stall or a player error): stop, drop the stale position and prepare again at the live edge. */
+    data object RetryAtLiveEdge : PlayerEffect
 
     data class SelectAudioTrack(val groupIndex: Int, val trackIndex: Int) : PlayerEffect
 

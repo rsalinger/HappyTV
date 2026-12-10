@@ -138,91 +138,135 @@ internal class BackKeyGate(
     }
 }
 
+/**
+ * Why the host's [HostMode] changed (#267), for the playback event log. [expected] causes are the
+ * viewer's own doing or a lifecycle stop; leaving full screen for anything else saves a playback report.
+ */
+internal enum class ModeCause(val label: String, val expected: Boolean) {
+    Play("play", true),
+    UserSelect("user select", true),
+    UserBack("user back", true),
+    Lifecycle("lifecycle", true),
+    Other("other", false),
+}
+
 /** What the activity does with one Back key event ([LongBackSequence]). */
 internal enum class LongBackDecision {
-    /** Not ours: let Compose and the system handle it. */
+    /** Not ours: let Compose and the system handle it (a key-up with no key-down of ours before it). */
     Pass,
 
-    /** A hold in full screen: stop playback now. Consume the event. */
+    /**
+     * A short press: the key-down and repeats were held back, so on the release the activity is
+     * given a synthesized down and up (a short Back acts on release, everywhere). Consume the real one.
+     */
+    Replay,
+
+    /** A hold in full screen released before [REPORT_HOLD_MILLIS]: stop playback. Consume the event. */
     FireStop,
 
-    /** A 2 s hold in the Live TV preview (#138): back to full screen of the playing channel. */
+    /** Back held [PREVIEW_HOLD_MILLIS] in the Live TV preview (#138, #294): back to full screen at once, key still down. */
     FireReturn,
+
+    /** Back held for [REPORT_HOLD_MILLIS] (#267): save a playback report, keep playing. Consume the event. */
+    FireReport,
 
     /** The rest of a hold that already fired (repeats, key-up): swallow. */
     Consume,
 }
 
-/** How long Back is held in the Live TV preview to return to full screen (#138). */
+/** How long Back is held in the Live TV preview before it returns to full screen, while still held (#138, #294). */
 internal const val PREVIEW_HOLD_MILLIS = 2_000L
 
+/** How long Back is held, on any screen, to save a playback report (#267). */
+internal const val REPORT_HOLD_MILLIS = 3_000L
+
 /**
- * Activity-level long-press Back (#16 re-QA, #138). Compose-level handling needs
- * focus inside the player, and for about a second after OK enters Full there is
- * none, so the activity watches the key first.
+ * Back key sequencing (#16 re-QA, #66, #138, #267), applied ahead of Compose by the shared
+ * [com.rysal.happytv.ui.feedback.BackHoldController]. Every Back key-down and repeat is held back
+ * from the screen, so nothing can act on it mid-hold; what happens depends on when the key is released.
+ * [mode] is the player host's mode, or null on a screen with no player.
  *
- * - Full: a hold (repeat or FLAG_LONG_PRESS) stops playback, once.
- * - Preview: platform repeats do nothing. The activity starts a [PREVIEW_HOLD_MILLIS]
- *   timer on the key-down (repeats are not guaranteed to arrive) and asks
- *   [onHoldTimeout] when it runs out: still down in Preview, it returns to full
- *   screen, once. A release before that is a short Back.
- * - Idle: nothing new.
- *
- * Once fired, the whole remaining sequence, key-up included, is consumed, so it
- * can never also trigger the short Back on release.
+ * - Released early: [LongBackDecision.Replay], a short Back, delivered on release exactly as the screen
+ *   would have seen it.
+ * - Full: a hold (a repeat or FLAG_LONG_PRESS arrived) released before [REPORT_HOLD_MILLIS] stops playback.
+ * - Preview (#294): a hold reaching [PREVIEW_HOLD_MILLIS] returns to full screen at once, while the key is
+ *   still down ([onPreviewTimeout], or a repeat past the mark). The rest of that press, repeats and key-up,
+ *   is swallowed, so it neither saves a report nor acts as a short Back in full screen.
+ * - Held for [REPORT_HOLD_MILLIS], anywhere: [LongBackDecision.FireReport] once, nothing else happens,
+ *   and the key-up is swallowed.
+ * - [cancel] (the window lost focus, the activity paused): forget the press; its key-up neither
+ *   replays nor reports.
  */
 internal class LongBackSequence {
     private var fired = false
     private var pressed = false
+    private var held = false
+    private var orphan = false
 
-    fun onDown(mode: HostMode, repeatCount: Int, longPressFlag: Boolean): LongBackDecision {
+    /** [heldMillis]: how long the key has been down (event time minus down time). */
+    fun onDown(mode: HostMode?, repeatCount: Int, longPressFlag: Boolean, heldMillis: Long = 0L): LongBackDecision {
         if (repeatCount == 0 && !longPressFlag) {
             fired = false
             pressed = true
-            return LongBackDecision.Pass
+            held = false
+            orphan = false
+            return LongBackDecision.Consume
         }
         if (fired) return LongBackDecision.Consume
-        return when (mode) {
-            HostMode.Idle, HostMode.Preview -> LongBackDecision.Pass
-            HostMode.Full -> { fired = true; LongBackDecision.FireStop }
+        if (pressed && mode == HostMode.Preview && heldMillis >= PREVIEW_HOLD_MILLIS) {
+            fired = true
+            return LongBackDecision.FireReturn
         }
+        if (pressed && heldMillis >= REPORT_HOLD_MILLIS) {
+            fired = true
+            return LongBackDecision.FireReport
+        }
+        if (pressed && mode == HostMode.Full) held = true
+        return LongBackDecision.Consume
     }
 
-    /** The [PREVIEW_HOLD_MILLIS] timer started on the key-down ran out. */
-    fun onHoldTimeout(mode: HostMode): LongBackDecision {
+    /** The [PREVIEW_HOLD_MILLIS] timer started on a key-down in the preview ran out with the key still down. */
+    fun onPreviewTimeout(mode: HostMode?): LongBackDecision {
         if (!pressed || fired || mode != HostMode.Preview) return LongBackDecision.Pass
         fired = true
         return LongBackDecision.FireReturn
     }
 
-    fun onUp(): LongBackDecision {
+    /** The [REPORT_HOLD_MILLIS] timer started on the key-down ran out with the key still down. */
+    fun onReportTimeout(): LongBackDecision {
+        if (!pressed || fired) return LongBackDecision.Pass
+        fired = true
+        return LongBackDecision.FireReport
+    }
+
+    fun onUp(mode: HostMode?, heldMillis: Long = 0L): LongBackDecision {
         val wasFired = fired
+        val wasHeld = held
+        val wasPressed = pressed
+        val wasOrphan = orphan
+        reset()
+        orphan = false
+        // The release of a press that was cancelled (its key-down was already held back): swallow it.
+        if (wasOrphan) return LongBackDecision.Consume
+        if (wasFired) return LongBackDecision.Consume
+        if (!wasPressed) return LongBackDecision.Pass
+        return when {
+            mode == HostMode.Full && wasHeld -> LongBackDecision.FireStop
+            mode == HostMode.Preview && heldMillis >= PREVIEW_HOLD_MILLIS -> LongBackDecision.FireReturn
+            else -> LongBackDecision.Replay
+        }
+    }
+
+    /** Drop a half-seen press; its release is swallowed and does nothing. */
+    fun cancel() {
+        if (pressed) orphan = true
+        reset()
+    }
+
+    private fun reset() {
         fired = false
         pressed = false
-        return if (wasFired) LongBackDecision.Consume else LongBackDecision.Pass
+        held = false
     }
 }
 
-/**
- * Activity-level Back routing shared by the hosts (#66). Returns true when the
- * event is consumed: a hold (repeat or FLAG_LONG_PRESS) calls [stop] once and the
- * rest of the sequence, key-up included, is swallowed so it cannot also act as a
- * short Back. A plain down/up passes through untouched.
- */
-internal fun LongBackSequence.routeBack(
-    event: android.view.KeyEvent,
-    mode: HostMode,
-    stop: () -> Unit,
-): Boolean {
-    if (event.keyCode != android.view.KeyEvent.KEYCODE_BACK) return false
-    val decision = when (event.action) {
-        android.view.KeyEvent.ACTION_DOWN -> onDown(mode, event.repeatCount, event.isLongPress)
-        android.view.KeyEvent.ACTION_UP -> onUp()
-        else -> LongBackDecision.Pass
-    }
-    return when (decision) {
-        LongBackDecision.FireStop -> { stop(); true }
-        LongBackDecision.Consume -> true
-        LongBackDecision.Pass, LongBackDecision.FireReturn -> false
-    }
-}

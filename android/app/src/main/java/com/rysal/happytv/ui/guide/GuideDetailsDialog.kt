@@ -2,6 +2,7 @@ package com.rysal.happytv.ui.guide
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,8 +59,7 @@ import com.rysal.happytv.ui.theme.tabular
  *
  * Buttons follow the conditional set: **Watch now** on now only; **Watch from the
  * start** on now/ended x replay channels (secondary next to Watch now, primary for
- * an ended program); **Remind me** for future programs (disabled-looking, v1.1
- * chip, still a focus stop).
+ * an ended program). A future program has no button: the card itself holds focus.
  *
  * The description is not part of [dialog]: it is one single-row read for this
  * program ([loadDescription], off the main thread), filled in when it lands, so
@@ -67,9 +67,15 @@ import com.rysal.happytv.ui.theme.tabular
  * either: the open and close budgets are 150 ms each (`guide.details.open` /
  * `guide.details.close`).
  *
- * Focus is Compose's: the first button takes it, Left/Right walk the buttons,
- * Up/Down are trapped inside, Back and a tap on the scrim close.
+ * Focus is Compose's: the first button takes it (the card itself when there is no
+ * button), Left/Right walk the buttons, the D-pad is trapped inside, Back and a tap
+ * on the scrim close.
  */
+private val dialogTrappedKeys = setOf(
+    Key.DirectionLeft, Key.DirectionRight, Key.DirectionUp, Key.DirectionDown,
+    Key.DirectionCenter, Key.Enter, Key.NumPadEnter,
+)
+
 @Composable
 fun GuideDetailsDialog(
     dialog: GuideDialogUi,
@@ -80,6 +86,7 @@ fun GuideDetailsDialog(
 ) {
     val d = browseDesign()
     val type = browseType()
+    val cardRequester = remember { FocusRequester() }
     val requesters = remember { HashMap<GuideDialogButton, FocusRequester>() }
     fun requesterFor(button: GuideDialogButton) = requesters.getOrPut(button) { FocusRequester() }
 
@@ -95,7 +102,7 @@ fun GuideDetailsDialog(
     LaunchedEffect(Unit) {
         withFrameNanos { }
         HtvPerf.end(HtvPerf.GUIDE_DETAILS_OPEN)
-        requesterFor(dialog.initialButton).requestWhenAttached()
+        (dialog.initialButton?.let { requesterFor(it) } ?: cardRequester).requestWhenAttached()
     }
 
     Box(
@@ -126,7 +133,15 @@ fun GuideDetailsDialog(
                 .offset(d.px(480), d.px(200))
                 .width(d.px(960))
                 .background(HappyTvColors.Raised, RoundedCornerShape(d.px(24)))
-                .padding(start = d.px(48), top = d.px(40), end = d.px(48), bottom = d.px(40)),
+                .padding(start = d.px(48), top = d.px(40), end = d.px(48), bottom = d.px(40))
+                // Holds focus when there is no button, so the guide underneath never
+                // sees a key. Before the focusable: a FocusRequester only finds targets after it.
+                .focusRequester(cardRequester)
+                .focusable(enabled = dialog.buttons.isEmpty())
+                .onPreviewKeyEvent { event ->
+                    // Only reached when no button holds focus: swallow the D-pad.
+                    dialog.buttons.isEmpty() && event.key in dialogTrappedKeys
+                },
             verticalArrangement = Arrangement.spacedBy(d.px(20)),
         ) {
             // 1. Channel: monogram + "101 - Northbay News".
@@ -215,7 +230,6 @@ fun GuideDetailsDialog(
                             when (button) {
                                 GuideDialogButton.WATCH_NOW -> onWatchNow()
                                 GuideDialogButton.WATCH_FROM_START -> onWatchFromStart()
-                                GuideDialogButton.REMIND -> Unit // v1.1 chip - reminders land later
                             }
                         },
                     )
@@ -253,11 +267,6 @@ private fun DialogButton(
             labelColor = if (primary) HappyTvColors.OnAccent else HappyTvColors.TextPrimary
             weight = FontWeight.W700
         }
-        GuideDialogButton.REMIND -> {
-            background = HappyTvColors.Overlay
-            labelColor = HappyTvColors.TextTertiary
-            weight = FontWeight.W700
-        }
     }
 
     Row(
@@ -282,7 +291,7 @@ private fun DialogButton(
             // Before the surface: a FocusRequester only finds focus targets after it.
             .focusRequester(requester)
             .htvClickableSurface(radiusPx = 32, background = background, onClick = onClick)
-            .padding(start = d.px(32), end = if (button == GuideDialogButton.REMIND) d.px(20) else d.px(36)),
+            .padding(start = d.px(32), end = d.px(36)),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(d.px(12)),
     ) {
@@ -299,32 +308,15 @@ private fun DialogButton(
                 tint = labelColor,
                 modifier = Modifier.size(d.px(32)),
             )
-            GuideDialogButton.REMIND -> Unit
         }
         Text(
             text = when (button) {
                 GuideDialogButton.WATCH_NOW -> "Watch now"
                 GuideDialogButton.WATCH_FROM_START -> "Watch from the start"
-                GuideDialogButton.REMIND -> "Remind me"
             },
             style = type.compactRowName.copy(fontWeight = weight),
             color = labelColor,
         )
-        if (button == GuideDialogButton.REMIND) {
-            Box(
-                modifier = Modifier
-                    .height(d.px(36))
-                    .background(HappyTvColors.Raised, RoundedCornerShape(d.px(18)))
-                    .padding(horizontal = d.px(12)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "v1.1",
-                    style = type.compactCaptionSemibold,
-                    color = HappyTvColors.TextSecondary,
-                )
-            }
-        }
     }
 }
 

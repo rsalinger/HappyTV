@@ -404,7 +404,7 @@ class PlayerViewModelTest {
 
         vm.onStreamError()
         assertEquals(PlayerViewModel.RETRYING_MESSAGE, vm.message.value)
-        assertEquals(listOf<PlayerEffect>(PlayerEffect.RetryPrepare), effects.toList())
+        assertEquals(listOf<PlayerEffect>(PlayerEffect.RetryAtLiveEdge), effects.toList())
 
         vm.onStreamError()
         assertTrue(vm.state.value is PlayerUiState.Ready)
@@ -412,6 +412,119 @@ class PlayerViewModelTest {
         vm.onStreamError() // third inside 30 s
         assertTrue(vm.state.value is PlayerUiState.Offline)
         assertEquals("N", (vm.state.value as PlayerUiState.Offline).content.channelName)
+    }
+
+    @Test
+    fun `a live player error retries at the live edge`() = runTest {
+        val repo = fakeRepository(live = mapOf("7" to liveStream("7", name = "N")))
+        val vm = viewModel(PlayerLaunch.live("7"), repo)
+        val effects = recordEffects(vm)
+
+        vm.onStreamError(null, 2001)
+
+        assertEquals(listOf<PlayerEffect>(PlayerEffect.RetryAtLiveEdge), effects.toList())
+    }
+
+    @Test
+    fun `a movie player error still resumes at its position with a plain prepare`() = runTest {
+        val vm = viewModel(PlayerLaunch.movie("9"), fakeRepository(vod = mapOf("9" to VodStream(id = "9", categoryId = "1", name = "The Long Coast", containerExtension = "mkv"))))
+        val effects = recordEffects(vm)
+
+        vm.onStreamError(null, 2001)
+
+        assertEquals(listOf<PlayerEffect>(PlayerEffect.RetryPrepare), effects.toList())
+    }
+
+    @Test
+    fun `a replay player error still resumes at its position with a plain prepare`() = runTest {
+        val vm = viewModel(replayLaunch(), fakeRepository(live = mapOf("7" to liveStream("7", name = "Capital Desk", archive = true))))
+        val effects = recordEffects(vm)
+
+        vm.onStreamError(null, 2001)
+
+        assertEquals(listOf<PlayerEffect>(PlayerEffect.RetryPrepare), effects.toList())
+    }
+
+    @Test
+    fun `stalls spend the same budget as errors, two live-edge retries then offline`() = runTest {
+        val repo = fakeRepository(live = mapOf("7" to liveStream("7", name = "N")))
+        val vm = viewModel(PlayerLaunch.live("7"), repo)
+        val effects = recordEffects(vm)
+
+        vm.onStreamStall()
+        assertEquals(PlayerViewModel.RETRYING_MESSAGE, vm.message.value)
+        vm.onStreamStall()
+        assertTrue(vm.state.value is PlayerUiState.Ready)
+        vm.onStreamStall()
+
+        assertEquals(listOf<PlayerEffect>(PlayerEffect.RetryAtLiveEdge, PlayerEffect.RetryAtLiveEdge), effects.toList())
+        assertTrue(vm.state.value is PlayerUiState.Offline)
+    }
+
+    @Test
+    fun `a late error or stall under any terminal card changes nothing`() = runTest {
+        val repo = fakeRepository(live = mapOf("7" to liveStream("7", name = "N")))
+        val offline = viewModel(PlayerLaunch.live("7"), repo)
+        repeat(3) { offline.onStreamStall() }
+        val unsupported = viewModel(PlayerLaunch.live("7"), repo)
+        unsupported.onStreamError(null, 4001)
+        val redirect = viewModel(PlayerLaunch.live("7"), repo)
+        redirect.onStreamError(refusedRedirect(), 2001)
+
+        for (vm in listOf(offline, unsupported, redirect)) {
+            val card = vm.state.value
+            val effects = recordEffects(vm)
+            val before = effects.size // effects sent on the way to the card are not the late ones
+            vm.clearMessage()
+            vm.onStreamError(null, 2001)
+            vm.onStreamStall()
+            assertEquals(card, vm.state.value)
+            assertNull(vm.message.value)
+            assertEquals(before, effects.size)
+        }
+    }
+
+    @Test
+    fun `try again from the offline card gives a fresh budget`() = runTest {
+        val repo = fakeRepository(live = mapOf("7" to liveStream("7", name = "N")))
+        val vm = viewModel(PlayerLaunch.live("7"), repo)
+        repeat(3) { vm.onStreamStall() }
+        assertTrue(vm.state.value is PlayerUiState.Offline)
+
+        vm.retry()
+        vm.onStreamStall()
+        vm.onStreamStall()
+        assertTrue(vm.state.value is PlayerUiState.Ready)
+        vm.onStreamStall()
+        assertTrue(vm.state.value is PlayerUiState.Offline)
+    }
+
+    @Test
+    fun `a stall and an error share one budget`() = runTest {
+        val repo = fakeRepository(live = mapOf("7" to liveStream("7", name = "N")))
+        val vm = viewModel(PlayerLaunch.live("7"), repo)
+
+        vm.onStreamError(null, 2001)
+        vm.onStreamStall()
+        vm.onStreamError(null, 2001)
+
+        assertTrue(vm.state.value is PlayerUiState.Offline)
+    }
+
+    @Test
+    fun `a stall after the offline card does nothing`() = runTest {
+        val repo = fakeRepository(live = mapOf("7" to liveStream("7", name = "N")))
+        val vm = viewModel(PlayerLaunch.live("7"), repo)
+        val effects = recordEffects(vm)
+        repeat(3) { vm.onStreamStall() }
+        assertTrue(vm.state.value is PlayerUiState.Offline)
+        vm.clearMessage()
+        val before = effects.size
+
+        vm.onStreamStall()
+
+        assertEquals(before, effects.size)
+        assertEquals(null, vm.message.value)
     }
 
     @Test
@@ -462,10 +575,84 @@ class PlayerViewModelTest {
 
         vm.onStreamError(networkFailure, 2001) // IO_NETWORK_CONNECTION_FAILED
         assertEquals(PlayerViewModel.RETRYING_MESSAGE, vm.message.value)
-        assertEquals(listOf<PlayerEffect>(PlayerEffect.RetryPrepare), effects.toList())
+        assertEquals(listOf<PlayerEffect>(PlayerEffect.RetryAtLiveEdge), effects.toList())
         vm.onStreamError(networkFailure, 2001)
         assertTrue(vm.state.value is PlayerUiState.Ready)
         vm.onStreamError(networkFailure, 2001)
+
+        assertTrue(vm.state.value is PlayerUiState.Offline)
+    }
+
+    // ------------------------------------------------------ #272 undecodable video
+
+    private val skippedVideo = TrackSupport(listOf(VideoTrackFit(TrackFit.Unsupported, selected = false)))
+    private val playableVideo = TrackSupport(listOf(VideoTrackFit(TrackFit.Supported, selected = true)))
+    private val exceedingVideo = TrackSupport(listOf(VideoTrackFit(TrackFit.ExceedsCapabilities, selected = true)))
+
+    @Test
+    fun `tracks with video none of which is playable go to the unsupported format card`() = runTest {
+        val repo = fakeRepository(live = mapOf("7" to liveStream("7", name = "N")))
+        val vm = viewModel(PlayerLaunch.live("7"), repo)
+        val effects = recordEffects(vm)
+
+        vm.onTracks(null, skippedVideo)
+
+        assertTrue(vm.state.value is PlayerUiState.UnsupportedFormat)
+        assertEquals(emptyList<PlayerEffect>(), effects.toList())
+        // Tracks going empty when the player stops does not undo the card.
+        vm.onTracks(null)
+        assertTrue(vm.state.value is PlayerUiState.UnsupportedFormat)
+    }
+
+    @Test
+    fun `tracks arriving again with a playable variant keep playing`() = runTest {
+        val repo = fakeRepository(live = mapOf("7" to liveStream("7", name = "N")))
+        val vm = viewModel(PlayerLaunch.live("7"), repo)
+
+        vm.onTracks(null, playableVideo)
+        vm.onTracks(null, TrackSupport(listOf(VideoTrackFit(TrackFit.Unsupported, false), VideoTrackFit(TrackFit.Supported, true))))
+
+        assertTrue(vm.state.value is PlayerUiState.Ready)
+    }
+
+    @Test
+    fun `audio-only tracks and unknown support keep playing`() = runTest {
+        val repo = fakeRepository(live = mapOf("7" to liveStream("7", name = "N")))
+        val vm = viewModel(PlayerLaunch.live("7"), repo)
+
+        vm.onTracks(null, TrackSupport(emptyList()))
+        vm.onTracks(null)
+
+        assertTrue(vm.state.value is PlayerUiState.Ready)
+    }
+
+    @Test
+    fun `decoding failure on video that exceeds capabilities goes to the card on the first error`() = runTest {
+        val repo = fakeRepository(live = mapOf("7" to liveStream("7", name = "N")))
+        val vm = viewModel(PlayerLaunch.live("7"), repo)
+        val effects = recordEffects(vm)
+
+        vm.onTracks(null, exceedingVideo)
+        assertTrue(vm.state.value is PlayerUiState.Ready)
+        vm.onStreamError(null, 4003)
+
+        assertTrue(vm.state.value is PlayerUiState.UnsupportedFormat)
+        assertEquals(null, vm.message.value)
+        assertEquals(emptyList<PlayerEffect>(), effects.toList())
+    }
+
+    @Test
+    fun `decoding failure on a supported track keeps retrying then goes offline`() = runTest {
+        val repo = fakeRepository(live = mapOf("7" to liveStream("7", name = "N")))
+        val vm = viewModel(PlayerLaunch.live("7"), repo)
+        val effects = recordEffects(vm)
+
+        vm.onTracks(null, playableVideo)
+        vm.onStreamError(null, 4003)
+        assertEquals(PlayerViewModel.RETRYING_MESSAGE, vm.message.value)
+        assertEquals(listOf<PlayerEffect>(PlayerEffect.RetryAtLiveEdge), effects.toList())
+        vm.onStreamError(null, 4003)
+        vm.onStreamError(null, 4003)
 
         assertTrue(vm.state.value is PlayerUiState.Offline)
     }
@@ -652,7 +839,7 @@ class PlayerViewModelTest {
 
         vm.onStreamError(null, 4003) // ERROR_CODE_DECODING_FAILED
         assertEquals(PlayerViewModel.RETRYING_MESSAGE, vm.message.value)
-        assertEquals(listOf<PlayerEffect>(PlayerEffect.RetryPrepare), effects.toList())
+        assertEquals(listOf<PlayerEffect>(PlayerEffect.RetryAtLiveEdge), effects.toList())
         vm.onStreamError(null, 4003)
         assertTrue(vm.state.value is PlayerUiState.Ready)
         vm.onStreamError(null, 4003)
@@ -679,6 +866,34 @@ class PlayerViewModelTest {
             body,
         )
         assertFalse("copy stays format-generic: \"$body\"", body.contains("4K", ignoreCase = true))
+    }
+
+    @Test
+    fun `the unsupported card names the channel, movie or episode that was playing`() {
+        fun content(mode: PlaybackMode, isEpisode: Boolean = false) = PlayerContent(
+            url = "u", mode = mode, title = "t", topLine = null, channelName = null,
+            monogram = null, monogramPalette = null, nowNext = null,
+            progress = PlayerProgress(null, null, 0f, 0f, null, ScrubberDot.PulsingRed),
+            badge = null, isEpisode = isEpisode,
+        )
+        val live = content(PlaybackMode.Live)
+        assertEquals("This TV can't play this channel's video.", PlayerViewModel.unsupportedFormatHeading(live))
+        assertEquals(
+            "The channel uses a video format this TV doesn't support. Try another channel.",
+            PlayerViewModel.unsupportedFormatBody(live),
+        )
+        val movie = content(PlaybackMode.Movie)
+        assertEquals("This TV can't play this movie's video.", PlayerViewModel.unsupportedFormatHeading(movie))
+        assertEquals(
+            "This movie uses a video format this TV doesn't support. Try another movie.",
+            PlayerViewModel.unsupportedFormatBody(movie),
+        )
+        val episode = content(PlaybackMode.Movie, isEpisode = true)
+        assertEquals("This TV can't play this episode's video.", PlayerViewModel.unsupportedFormatHeading(episode))
+        assertEquals(
+            "This episode uses a video format this TV doesn't support. Try another episode.",
+            PlayerViewModel.unsupportedFormatBody(episode),
+        )
     }
 
     // --------------------------------------------------------------- controls

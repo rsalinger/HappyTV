@@ -13,7 +13,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * the process), so the app dies exactly as it did without it.
  *
  * Inside the handler the work is kept to a minimum: text is built from the throwable already in
- * hand, redacted, and written with one file write. No logcat, no Context calls, no locks, nothing
+ * hand, redacted, and written with one file write (and one copy to the external folder, whose path
+ * was looked up at startup). No logcat, no Context calls, no locks, nothing
  * that can block. Anything that fails is swallowed; the previous handler always runs. A second
  * uncaught exception while the first is being handled is not written again.
  */
@@ -136,22 +137,30 @@ class CrashRecorder(
         var current: CrashRecorder? = null
             private set
 
+        /** Build and device facts for the report header; shared with the playback reports (#267). */
+        fun deviceEnvironment() = ReportEnvironment(
+            versionName = BuildConfig.VERSION_NAME,
+            versionCode = BuildConfig.VERSION_CODE,
+            buildType = BuildConfig.BUILD_TYPE,
+            commit = BuildConfig.GIT_SHA,
+            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}",
+            androidRelease = Build.VERSION.RELEASE.orEmpty(),
+            apiLevel = Build.VERSION.SDK_INT,
+            pid = Process.myPid(),
+        )
+
         fun create(context: Context): CrashRecorder {
             val app = context.applicationContext
-            val store = CrashReportStore(File(app.filesDir, CrashReportStore.DIR_NAME), redact = ReportRedactor::redact)
-            val environment = ReportEnvironment(
-                versionName = BuildConfig.VERSION_NAME,
-                versionCode = BuildConfig.VERSION_CODE,
-                buildType = BuildConfig.BUILD_TYPE,
-                commit = BuildConfig.GIT_SHA,
-                deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}",
-                androidRelease = Build.VERSION.RELEASE.orEmpty(),
-                apiLevel = Build.VERSION.SDK_INT,
-                pid = Process.myPid(),
+            val store = CrashReportStore(
+                dir = File(app.filesDir, CrashReportStore.DIR_NAME),
+                redact = ReportRedactor::redact,
+                mirrorDir = ExternalReports.warmedSupplier(app),
+                mirrorKinds = setOf(ReportKind.CRASH, ReportKind.EXIT),
+                onMirrorError = ExternalReports::logFailure,
             )
             return CrashRecorder(
                 store = store,
-                environment = environment,
+                environment = deviceEnvironment(),
                 exitSource = { after -> ExitReasons.read(app, after) },
             ).also { current = it }
         }

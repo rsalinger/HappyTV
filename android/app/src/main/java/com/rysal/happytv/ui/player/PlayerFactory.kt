@@ -44,7 +44,7 @@ object PlayerFactory {
         Log.i(TAG, "PlayerFactory.build() called")
         val player = ExoPlayer.Builder(context)
             .setRenderersFactory(
-                DefaultRenderersFactory(context)
+                HevcRepairRenderersFactory(context)
                     .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON),
             )
             .setLoadControl(iptvLoadControl())
