@@ -34,8 +34,8 @@ android {
         applicationId = "com.rysal.happytv"
         minSdk = 23
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.2.1"
         buildConfigField("String", "GIT_SHA", "\"$gitShortSha\"")
     }
 

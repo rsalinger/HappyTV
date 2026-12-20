@@ -332,6 +332,24 @@ internal fun railReturnTarget(
     else -> RailReturn.FirstRow
 }
 
+/**
+ * #301: the provider category to show when Back returns from a channel Search opened. Null when the
+ * shown list has the channel, the channel or its category is hidden or unknown (the rail lists only
+ * visible categories), so nothing hidden is revealed. The channel's own provider category wins over
+ * Favorites or Recently watched.
+ */
+internal fun searchReturnCategory(
+    channelShown: Boolean,
+    location: ChannelLocation?,
+    categories: List<LiveCategoryItem>,
+): LiveCategorySelection? {
+    if (channelShown || location == null || location.hidden) return null
+    return categories.firstNotNullOfOrNull { item ->
+        (item as? LiveCategoryItem.ProviderCategory)?.target
+            ?.takeIf { it is LiveCategorySelection.Category && it.categoryId == location.categoryId }
+    }
+}
+
 /** Where the D-pad goes when Back brings the viewer from full screen to the list (#292). */
 internal sealed interface BackFocusTarget {
     /** The playing channel's own row or cell. */
@@ -628,33 +646,84 @@ private fun LiveTvContent(
     // that as landed.
     var jumpInFlight by remember { mutableStateOf(false) }
     val playbackRestoreTick = playback?.restoreTick ?: 0
+    // #301: whether the D-pad is on this channel's own row or cell, in the list or in the guide.
+    val focusIsOnChannel: (String) -> Boolean = { id ->
+        if (guideShownNow) {
+            focusedGuide.value?.let { f ->
+                val row = when (f) {
+                    is GuideFocus.ChannelCell -> f.row
+                    is GuideFocus.Program -> f.row
+                }
+                currentGuide?.rows?.getOrNull(row)?.channel?.streamId == id
+            } == true
+        } else {
+            focusedChannelId.value == id
+        }
+    }
     LaunchedEffect(playbackRestoreTick) {
         val host = playback ?: return@LaunchedEffect
         if (playbackRestoreTick == 0) return@LaunchedEffect
         val id = host.restoreStreamId
-        jumpInFlight = id != null && host.restoreJump
+        val jump = host.restoreJump ||
+            (host.restoreFromSearch && id != null && currentState.channels.none { it.stream.id == id })
+        jumpInFlight = id != null && jump
         // A category just picked with OK on the rail may still be pending; once the jump has
         // moved the selection it must not fire later and send focus to its first row.
         if (jumpInFlight) pendingSelect = null
-        // A newer restore cancels this one; the flag must not outlive either.
-        currentCoroutineContext()[Job]?.invokeOnCompletion { jumpInFlight = false }
+        // A newer restore cancels this one; the flags must not outlive either.
+        val restoreTickNow = playbackRestoreTick
+        currentCoroutineContext()[Job]?.invokeOnCompletion {
+            jumpInFlight = false
+            host.restoreSettled(restoreTickNow)
+        }
+        // #301: a focus remembered from an earlier visit (this category or another) says nothing
+        // about where this return goes; only the picked channel's row counts as landed.
+        // A zap in full screen clears the Search pick (any play does) but sets the hold-return flag,
+        // so a return after a zap is held to the same rule: the playing channel's row, strictly.
+        val strictRestore = host.restoreFromSearch || host.restoreJump
+        // The row that had focus before the player took over: where the D-pad goes back to when the
+        // channel cannot be shown (hidden channel or category, or not found), instead of nowhere.
+        val priorChannelId: String? = if (guideShownNow) {
+            focusedGuide.value?.let { f ->
+                currentGuide?.rows?.getOrNull(
+                    when (f) {
+                        is GuideFocus.ChannelCell -> f.row
+                        is GuideFocus.Program -> f.row
+                    },
+                )?.channel?.streamId
+            }
+        } else {
+            focusedChannelId.value
+        }
+        val priorGuideFocus = focusedGuide.value
+        val priorListFocus = focusedChannelId.value
+        if (strictRestore) {
+            focusedGuide.value = null
+            focusedChannelId.value = null
+        }
         // #138: after a hold-return the D-pad goes to the playing channel's row from wherever
         // the hold started. The rail is folded first (a list under an open rail takes no
         // focus), then, if the channel is not in the rows shown, its own category is opened
         // with enough rows paged in to reach it.
-        if (id != null && host.restoreJump) {
+        if (id != null && jump) {
             if (!keepOpen) railOpen = false
             if (currentState.channels.none { it.stream.id == id }) {
                 val where = host.locate(id)
-                val target = where?.let { loc ->
-                    currentState.categories.firstNotNullOfOrNull { item ->
-                        (item as? LiveCategoryItem.ProviderCategory)?.target
-                            ?.takeIf { it is LiveCategorySelection.Category && it.categoryId == loc.categoryId }
+                val target = if (host.restoreJump) {
+                    where?.let { loc ->
+                        currentState.categories.firstNotNullOfOrNull { item ->
+                            (item as? LiveCategoryItem.ProviderCategory)?.target
+                                ?.takeIf { it is LiveCategorySelection.Category && it.categoryId == loc.categoryId }
+                        }
                     }
+                } else {
+                    searchReturnCategory(false, where, currentState.categories)
                 }
                 if (target != null && where != null) {
                     onJumpToCategory(target, where.rowsBefore + 1)
-                    withTimeoutOrNull(JUMP_CATEGORY_TIMEOUT_MILLIS) {
+                    // A category on a slow TV can take longer than the hold-return waits (#301).
+                    val categoryWait = if (strictRestore) SEARCH_CATEGORY_TIMEOUT_MILLIS else JUMP_CATEGORY_TIMEOUT_MILLIS
+                    withTimeoutOrNull(categoryWait) {
                         snapshotFlow { currentState.channels.any { it.stream.id == id } }.first { it }
                     }
                 }
@@ -676,13 +745,38 @@ private fun LiveTvContent(
         val backTarget = backFocusTarget(id, currentState.channels.asSequence().map { it.stream.id })
         restoreRowId = (backTarget as? BackFocusTarget.PlayingRow)?.id
         if (restoreRowId != null && !keepOpen && railOpen) railOpen = false
+        if (restoreRowId == null && strictRestore && priorChannelId != null &&
+            currentState.channels.any { it.stream.id == priorChannelId }
+        ) {
+            // The channel is not shown (hidden, or its category is): the row that had focus keeps it.
+            restoreRowId = priorChannelId
+            // The D-pad may still be on that row (nothing took it while the player was up), and a focus
+            // request on a node that already has focus raises no event: keep what it last reported, or
+            // the wait never sees it land and the fallback moves focus to the first row.
+            focusedGuide.value = priorGuideFocus
+            focusedChannelId.value = priorListFocus
+            if (!keepOpen && railOpen) railOpen = false
+        }
+        val restoreTarget = restoreRowId
         if (restoreRowId == null && !host.restoreJump) {
             // #292: a channel outside this list (Search opened it) starts the list from its first row.
             focusedChannelId.value = null
             focusedGuide.value = null
         }
+        val strict = strictRestore && restoreRowId != null
         val landed = restoreRowId != null &&
-            awaitFocus(timeoutMs = if (host.restoreJump) JUMP_GUIDE_TIMEOUT_MILLIS / 2 else FOCUS_WAIT_TIMEOUT_MS, landed = { channelsHaveFocus }, request = { menuRowFocus.tryRequest() })
+            awaitFocus(
+                timeoutMs = if (jump || strictRestore) JUMP_GUIDE_TIMEOUT_MILLIS / 2 else FOCUS_WAIT_TIMEOUT_MS,
+                // #301: from Search, focus anywhere in the pane is not the row asked for.
+                landed = { channelsHaveFocus && (!strict || (restoreTarget != null && focusIsOnChannel(restoreTarget))) },
+                request = { menuRowFocus.tryRequest() },
+            )
+        if (!landed && strictRestore) {
+            // The first row, not the row a visit before the search left behind.
+            focusedGuide.value = null
+            focusedChannelId.value = null
+            focusedSelection = null
+        }
         jumpInFlight = false
         if (!landed) listFocusTick++
         restoreRowId = null
@@ -1026,7 +1120,7 @@ private fun LiveTvContent(
                     // Not while the player owns the whole screen: the guide "healing" focus back onto
                     // a program and the player taking it back again fought every 0.3 s (#131).
                     healFocus = entryFocusDone && !overlayShown && !menuOpen && !state.isLoading &&
-                        playback?.fullActive != true && !jumpInFlight,
+                        playback?.fullActive != true && !jumpInFlight && playback?.restoreSettling != true,
                 )
             } else ChannelPane(
                 state = state,
@@ -2418,6 +2512,9 @@ private const val GUIDE_READY_TIMEOUT_MILLIS = 4_000L
 
 /** How long the hold-return waits for the playing channel's own category to load (#138). */
 private const val JUMP_CATEGORY_TIMEOUT_MILLIS = 3_000L
+
+/** The same wait after Search (#301): the Chromecast HD needs longer than the hold-return gives it. */
+private const val SEARCH_CATEGORY_TIMEOUT_MILLIS = 10_000L
 
 /** A cold guide can take seconds to build its grid; the jump waits for it (#138). */
 private const val JUMP_GUIDE_TIMEOUT_MILLIS = 8_000L

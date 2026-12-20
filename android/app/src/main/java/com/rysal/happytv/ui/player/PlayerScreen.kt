@@ -439,6 +439,11 @@ fun PlayerScreen(
             // without "Stop watching?". Nothing is saved: persistProgress ignores this state.
             viewModel.state.value is PlayerUiState.UnsupportedFormat &&
                 liveContent()?.mode == PlaybackMode.Movie -> onBack()
+            // #300: the same for the offline and insecure-redirect cards. Resume progress is
+            // written by the host's saveProgress() exactly as before.
+            (viewModel.state.value is PlayerUiState.Offline ||
+                viewModel.state.value is PlayerUiState.InsecureRedirect) &&
+                liveContent()?.mode == PlaybackMode.Movie -> onBack()
             tracksPanelOpen -> {
                 tracksPanelOpen = false
                 showControls()

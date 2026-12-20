@@ -26,6 +26,9 @@ class LivePlayback(
     private val fullActiveProvider: () -> Boolean = { false },
     /** Where a live channel sits in its provider category, to find it again when it is not in the current list. */
     val locate: suspend (streamId: String) -> ChannelLocation? = { null },
+    /** #301: the channel Search opened, while its first Back is still to come. */
+    private val searchPickProvider: () -> String? = { null },
+    private val clearSearchPick: () -> Unit = {},
 ) {
     /**
      * True while the player is full screen. The combined screen must not act on
@@ -68,14 +71,33 @@ class LivePlayback(
     var restoreJump: Boolean = false
         private set
 
+    /** The pending restore is for the channel Search opened (#301): its own category is shown if need be. */
+    var restoreFromSearch: Boolean = false
+        private set
+
+    /**
+     * True from the moment a Search or hold-return restore is requested until the screen has put the
+     * D-pad on the channel's row (#301). The guide's own focus healing waits meanwhile: it would
+     * take the first row, or the row it remembers, in the frames before the restore starts.
+     */
+    var restoreSettling: Boolean by mutableStateOf(false)
+
     /** Ask the screen to put the D-pad back on [streamId]'s row or cell. */
     fun requestRestore(streamId: String?) {
+        restoreFromSearch = streamId != null && searchPickProvider() == streamId
+        if (restoreFromSearch) clearSearchPick()
         restoreJump = jumpToPlayingOnBack
         jumpToPlayingOnBack = false
         restoreStreamId = streamId
+        restoreSettling = streamId != null && (restoreFromSearch || restoreJump)
         restoreTick++
+    }
+
+    /** The screen is done with the restore that was [tick]; a newer one keeps the flag. */
+    fun restoreSettled(tick: Int) {
+        if (tick == restoreTick) restoreSettling = false
     }
 }
 
 /** A channel's provider [categoryId] and the number of channels that sort before it there (#138). */
-data class ChannelLocation(val categoryId: String, val rowsBefore: Int)
+data class ChannelLocation(val categoryId: String, val rowsBefore: Int, val hidden: Boolean = false)

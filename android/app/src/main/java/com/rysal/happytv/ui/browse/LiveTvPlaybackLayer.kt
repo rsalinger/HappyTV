@@ -30,6 +30,7 @@ import com.rysal.happytv.ui.player.ModeCause
 import com.rysal.happytv.ui.player.playerRepository
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rysal.happytv.data.Graph
+import com.rysal.happytv.data.entity.StreamType
 import com.rysal.happytv.data.LiveTvView
 import com.rysal.happytv.ui.focus.awaitFocus
 import com.rysal.happytv.ui.focus.tryRequest
@@ -100,8 +101,16 @@ internal fun LiveTvPlaybackLayer(
             locate = { streamId ->
                 // Room suspend queries run on its own executor, never the main thread.
                 val dao = Graph.database.liveStreamDao()
-                dao.getById(streamId)?.let { ChannelLocation(it.categoryId, dao.rowsBefore(it.categoryId, it.num, it.name)) }
+                dao.getById(streamId)?.let {
+                    ChannelLocation(
+                        it.categoryId,
+                        dao.rowsBefore(it.categoryId, it.num, it.name),
+                        hidden = Graph.database.hiddenChannelDao().isHidden(streamId, StreamType.LIVE),
+                    )
+                }
             },
+            searchPickProvider = { host.searchPickId },
+            clearSearchPick = { host.searchPickId = null },
             fullActiveProvider = { modeState.value == HostMode.Full },
         )
         self

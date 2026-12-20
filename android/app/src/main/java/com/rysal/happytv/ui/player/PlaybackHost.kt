@@ -103,6 +103,12 @@ internal class PlaybackHost(
      */
     var channelList: ChannelListSource = ChannelListSource.OwnCategory
 
+    /**
+     * #301: the channel Search opened, until the Back that follows is handled or any other channel is
+     * played. Set by the activity after [play]; lets the list return to that channel's category.
+     */
+    var searchPickId: String? = null
+
     val mode: HostMode get() = _mode.value
     val playingStreamId: String? get() = _playingStreamId.value
 
@@ -231,6 +237,7 @@ internal class PlaybackHost(
      */
     fun play(launch: PlayerLaunch, list: ChannelListSource = ChannelListSource.OwnCategory) {
         channelList = list
+        searchPickId = null
         if (engine != null) HtvPerf.start(HtvPerf.PLAYER_ZAP)
         _playingStreamId.value = launch.streamId
         changeMode(HostMode.Full, ModeCause.Play)

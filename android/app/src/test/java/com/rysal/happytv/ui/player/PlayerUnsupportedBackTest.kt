@@ -30,8 +30,8 @@ import org.robolectric.annotation.Config
 
 /**
  * #291: Back on the unsupported-format card of a movie or episode leaves at once, with no
- * "Stop watching?" and nothing saved. The offline and insecure-redirect cards are pinned too,
- * so a later change to either shows up as a test diff (no decision on them yet).
+ * "Stop watching?" and nothing saved. #300 extends the leave-at-once rule to the offline and
+ * insecure-redirect cards (saved progress unchanged).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(AndroidJUnit4::class)
@@ -43,6 +43,7 @@ class PlayerUnsupportedBackTest {
 
     private val dispatcher = UnconfinedTestDispatcher()
     private val now = 1_713_542_400_000L
+    private var clockMs = now
     private var backs = 0
     private val saved = mutableListOf<WatchProgress>()
 
@@ -52,6 +53,7 @@ class PlayerUnsupportedBackTest {
     fun setUp() {
         Dispatchers.setMain(dispatcher)
         backs = 0
+        clockMs = now
         saved.clear()
     }
 
@@ -101,28 +103,83 @@ class PlayerUnsupportedBackTest {
     }
 
     @Test
-    fun backOnAnInsecureRedirectCardOfAMovieStillAsksStopWatching() {
+    fun backOnAnInsecureRedirectCardOfAMovieLeavesWithoutConfirmation() {
         val vm = movieVm()
         showCard(vm) { it.onStreamError(java.io.IOException("Unable to connect", InsecureRedirectException()), 2001) }
         assertTrue(vm.state.value is PlayerUiState.InsecureRedirect)
 
         press(KeyEvent.KEYCODE_BACK)
 
-        // Today's behavior, reported on #291 and left alone.
-        compose.onNode(hasText("Stop watching?")).assertExists()
-        assertEquals(0, backs)
+        assertEquals(1, backs)
+        compose.onNode(hasText("Stop watching?")).assertDoesNotExist()
     }
 
     @Test
-    fun backOnTheOfflineCardOfAMovieStillAsksStopWatching() {
+    fun backOnTheOfflineCardOfAMovieLeavesWithoutConfirmation() {
         val vm = movieVm()
         showCard(vm) { v -> repeat(12) { v.onStreamError(null, 2001) } }
         assertTrue("was ${vm.state.value::class.simpleName}", vm.state.value is PlayerUiState.Offline)
 
         press(KeyEvent.KEYCODE_BACK)
 
+        assertEquals(1, backs)
+        compose.onNode(hasText("Stop watching?")).assertDoesNotExist()
+    }
+
+    @Test
+    fun backOnTheOfflineAndRedirectCardsOfAnEpisodeLeavesWithoutConfirmation() {
+        val vm = episodeVm()
+        showCard(vm) { v -> repeat(12) { v.onStreamError(null, 2001) } }
+        assertTrue(vm.state.value is PlayerUiState.Offline)
+        press(KeyEvent.KEYCODE_BACK)
+        assertEquals(1, backs)
+        compose.onNode(hasText("Stop watching?")).assertDoesNotExist()
+    }
+
+    @Test
+    fun backOnAnEpisodeInsecureRedirectCardLeavesWithoutConfirmation() {
+        val vm = episodeVm()
+        showCard(vm) { it.onStreamError(java.io.IOException("Unable to connect", InsecureRedirectException()), 2001) }
+        assertTrue(vm.state.value is PlayerUiState.InsecureRedirect)
+        press(KeyEvent.KEYCODE_BACK)
+        assertEquals(1, backs)
+        compose.onNode(hasText("Stop watching?")).assertDoesNotExist()
+    }
+
+    @Test
+    fun backDuringNormalMoviePlaybackWithTimeLeftStillAsksStopWatching() {
+        val vm = movieVm()
+        showCard(vm) { }
+        assertTrue(vm.state.value is PlayerUiState.Ready)
+
+        press(KeyEvent.KEYCODE_BACK)
+        // The first Back may only hide the controls; the next one asks.
+        if (backs == 0 && compose.onAllNodes(hasText("Stop watching?")).fetchSemanticsNodes().isEmpty()) {
+            press(KeyEvent.KEYCODE_BACK)
+        }
+
         compose.onNode(hasText("Stop watching?")).assertExists()
         assertEquals(0, backs)
+    }
+
+    @Test
+    fun offlineAndRedirectCardsWriteNoProgressAndKeepWhatWasSavedBefore() {
+        val vm = movieVm()
+        vm.onMediaRendered()
+        vm.onBuffering(false)
+        vm.onIsPlayingChanged(true)
+        vm.onPosition(10 * 60_000L, 54 * 60_000L, 12 * 60_000L)
+        clockMs += 5 * 60_000L
+        // A save made while playing (pause, periodic) is the resume point that stays.
+        vm.persistProgress(10 * 60_000L, 54 * 60_000L)
+        assertEquals(listOf(10 * 60_000L), saved.map { it.positionMillis })
+
+        repeat(12) { vm.onStreamError(null, 2001) }
+        assertTrue(vm.state.value is PlayerUiState.Offline)
+        // What the host hands over on Back, release and onStop: ignored on the card.
+        vm.persistProgress(11 * 60_000L, 54 * 60_000L)
+
+        assertEquals(listOf(10 * 60_000L), saved.map { it.positionMillis })
     }
 
     // ------------------------------------------------------------------ setup
@@ -143,12 +200,12 @@ class PlayerUnsupportedBackTest {
             vod = mapOf("9" to VodStream(id = "9", categoryId = "1", name = "M", containerExtension = "mp4")),
             saved = saved,
         )
-        return PlayerViewModel(PlayerLaunch.movie("9"), repo, NoopHandle, clock = { now })
+        return PlayerViewModel(PlayerLaunch.movie("9"), repo, NoopHandle, clock = { clockMs })
     }
 
     private fun episodeVm(): PlayerViewModel {
         val repo = Repo(episode = PlayerEpisode("e1", "mp4", "Pilot", "Show"), saved = saved)
-        return PlayerViewModel(PlayerLaunch.series("5"), repo, NoopHandle, clock = { now })
+        return PlayerViewModel(PlayerLaunch.series("5"), repo, NoopHandle, clock = { clockMs })
     }
 
     private fun press(code: Int) {
